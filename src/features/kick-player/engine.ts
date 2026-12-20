@@ -1,0 +1,658 @@
+import type { ErrorData, LevelDetails } from "hls.js";
+import Hls from "hls.js";
+import { log } from "../../lib/log";
+import { gmGetText } from "../../lib/request";
+import { ServerClock } from "./clock";
+import { createPlaylistLoader, type RequestTiming } from "./loader";
+import {
+	isMediaPlaylist,
+	parseSegments,
+	pickLevelForHeight,
+	pickQuality,
+	qualityLabel,
+	rewritePlaylist,
+	type Segment,
+	serverTimeOf,
+	timeForDate,
+} from "./playlist";
+
+/** "live": Kick's low-latency feed. "dvr": the recording of the whole stream. */
+export type Mode = "live" | "dvr";
+
+export const AUTO = "auto";
+
+/**
+ * Latency (seconds behind Kick's server clock) held on the live feed. It starts low and rises a
+ * step with each stall, since the CDN delivers in bursts and a thin buffer runs dry, then eases
+ * back down after a while without stalls. Capped to stay under 3s.
+ */
+const LIVE_TARGET_MIN_S = 2;
+const LIVE_TARGET_MAX_S = 2.75;
+const LIVE_TARGET_STEP_S = 0.25;
+const LIVE_TARGET_RELAX_MS = 120_000;
+/** Playback within this many seconds of the target counts as live. */
+const AT_LIVE_SLACK_S = 1.5;
+/**
+ * The controller changes speed only outside this band around the target, and back to normal
+ * once within CORRECTION_DONE_S: every speed change can click, so steady playback stays at 1×.
+ */
+const CORRECTION_START_S = 0.6;
+const CORRECTION_DONE_S = 0.1;
+const CATCH_UP_RATE = 1.05;
+const SLOW_DOWN_RATE = 0.95;
+/** Don't speed up with less than this buffered; it would stall. */
+const MIN_BUFFER_TO_CATCH_UP_S = 0.8;
+/** Further than this behind the target with enough buffered, jump instead of speeding up. */
+const JUMP_THRESHOLD_S = 4;
+/** Leave the live feed for the recording when playback gets this close to its oldest segment. */
+const LIVE_LEAVE_MARGIN_MS = 6_000;
+/** A live start position must leave at least this much room, or the leave rule would bounce it straight back. */
+const LIVE_MIN_START_OFFSET_S = 12;
+/** Go back to the live feed when recording playback gets this close to the recording's end. */
+const DVR_CATCHUP_MARGIN_MS = 4_000;
+/** Distance from the newest segment when the low-latency path isn't available. */
+const LIVE_SYNC_S = 6;
+/** Auto quality on the live feed steps down after this many stalls within the window. */
+const STALLS_TO_DOWNGRADE = 2;
+const STALL_WINDOW_MS = 20_000;
+/** Stalls this soon after loading a source are just startup. */
+const STARTUP_GRACE_MS = 5_000;
+const MAX_NETWORK_RETRIES = 3;
+const MAX_MEDIA_RECOVERIES = 2;
+
+export interface EngineOptions {
+	video: HTMLVideoElement;
+	liveUrl: string;
+	/** Fallback start of the stream (ms) until the recording gives an exact one. */
+	startTime: number | null;
+	quality: string;
+	refreshLiveUrl: () => Promise<string | null>;
+	onChange: () => void;
+	onError: (message: string) => void;
+}
+
+export interface Timeline {
+	/** Server-clock ms of the stream's first frame. */
+	start: number;
+	/** Server-clock ms of the live position. */
+	end: number;
+	/** Server-clock ms currently playing, if known. */
+	position: number | null;
+}
+
+export class KickEngine {
+	mode: Mode = "live";
+	/** Set when the browser refused autoplay with sound and playback started muted instead. */
+	autoMuted = false;
+
+	private readonly video: HTMLVideoElement;
+	private readonly clock = new ServerClock();
+	private hls: Hls | null = null;
+	private liveUrl: string;
+	private recordingUrl: string | null = null;
+	private isLive = true;
+	private qualityPref: string;
+	private userRate = 1;
+	private streamStart: number | null;
+	/** Date.now() minus the newest live frame's date; the live edge when the clock isn't synced. */
+	private edgeOffset: number | null = null;
+	private recordingEnd: number | null = null;
+	/** The current live session plays segments still being produced (see `expandPrefetch`). */
+	private lowLatency = false;
+	/** Keep latency at the target. Off once the viewer pauses or seeks back on their own. */
+	private followLive = false;
+	private liveTarget = LIVE_TARGET_MIN_S;
+	private lastStallAt = 0;
+	/** Current latency correction: speeding up (1), slowing down (-1) or none (0). */
+	private correcting: -1 | 0 | 1 = 0;
+	private pendingStart: number | null = null;
+	private awaitingStart = false;
+	private loadedAt = 0;
+	private stalls: number[] = [];
+	/** Auto quality cap on the live feed after repeated stalls. */
+	private liveAutoCap: number | null = null;
+	private session = 0;
+	private networkRetries = 0;
+	private mediaRecoveries = 0;
+	private readonly timer: number;
+	private destroyed = false;
+
+	constructor(private readonly opts: EngineOptions) {
+		this.video = opts.video;
+		this.liveUrl = opts.liveUrl;
+		this.qualityPref = opts.quality;
+		this.streamStart = opts.startTime;
+		this.timer = window.setInterval(() => this.tick(), 250);
+		this.video.addEventListener("waiting", this.onWaiting);
+		this.video.addEventListener("pause", this.onPause);
+	}
+
+	start(): void {
+		this.load("live", null, false);
+	}
+
+	destroy(): void {
+		this.destroyed = true;
+		window.clearInterval(this.timer);
+		this.video.removeEventListener("waiting", this.onWaiting);
+		this.video.removeEventListener("pause", this.onPause);
+		this.destroyHls();
+	}
+
+	get hasRecording(): boolean {
+		return this.recordingUrl !== null;
+	}
+
+	get live(): boolean {
+		return this.isLive;
+	}
+
+	/** Playback speed chosen by the viewer (the latency controller adjusts around it). */
+	get rate(): number {
+		return this.userRate;
+	}
+
+	setRecording(url: string): void {
+		this.recordingUrl = url;
+		this.opts.onChange();
+	}
+
+	setLive(isLive: boolean): void {
+		if (isLive === this.isLive) return;
+		this.isLive = isLive;
+		if (!isLive && this.mode === "live" && this.recordingUrl) {
+			this.load("dvr", this.positionDate());
+		}
+		this.opts.onChange();
+	}
+
+	// ── timeline ────────────────────────────────────────────────────────────
+
+	timeline(): Timeline | null {
+		const end = this.edgeDate();
+		if (this.streamStart === null || end === null) return null;
+		return { start: this.streamStart, end, position: this.positionDate() };
+	}
+
+	/** Seconds between Kick's server clock and the frame on screen. */
+	latency(): number | null {
+		const pos = this.positionDate();
+		if (pos === null || !this.clock.synced) return null;
+		return (this.clock.now() - pos) / 1000;
+	}
+
+	/** Seconds behind the live position. */
+	behindLive(): number | null {
+		const end = this.edgeDate();
+		const pos = this.positionDate();
+		return end === null || pos === null ? null : Math.max(0, end - pos) / 1000;
+	}
+
+	atLiveEdge(): boolean {
+		const behind = this.behindLive();
+		const slack = this.lowLatency ? AT_LIVE_SLACK_S : LIVE_SYNC_S + 4;
+		return (
+			this.isLive && this.mode === "live" && behind !== null && behind <= slack
+		);
+	}
+
+	seekToDate(date: number): void {
+		const edge = this.edgeDate();
+		if (this.isLive && edge !== null && date >= edge - 3000) {
+			this.goLive();
+			return;
+		}
+		this.followLive = false;
+
+		const segments = this.segments();
+		const oldest = segments[0]?.date ?? null;
+		const inLiveWindow =
+			this.mode === "live" &&
+			oldest !== null &&
+			date >= oldest + LIVE_LEAVE_MARGIN_MS;
+		if (this.mode === "dvr" || inLiveWindow || !this.recordingUrl) {
+			const t = timeForDate(segments, date, true);
+			if (t !== null) {
+				this.video.currentTime = t;
+				return;
+			}
+		}
+
+		if (this.mode === "live" && this.recordingUrl) this.load("dvr", date);
+		else if (this.mode === "dvr" && this.isLive) this.load("live", date);
+	}
+
+	seekBy(seconds: number): void {
+		const pos = this.positionDate();
+		if (pos !== null) this.seekToDate(pos + seconds * 1000);
+	}
+
+	goLive(): void {
+		if (!this.isLive) return;
+		if (this.mode === "live" && this.hls) {
+			this.followLive = true;
+			const target = this.lowLatency
+				? timeForDate(this.segments(), this.liveTargetDate())
+				: this.hls.liveSyncPosition;
+			if (target != null) this.video.currentTime = target;
+		} else {
+			this.load("live", null);
+		}
+		if (this.video.paused) this.play();
+	}
+
+	// ── playback ────────────────────────────────────────────────────────────
+
+	play(): void {
+		this.video.play().catch((err: unknown) => {
+			if (
+				err instanceof DOMException &&
+				err.name === "NotAllowedError" &&
+				!this.video.muted
+			) {
+				this.video.muted = true;
+				this.autoMuted = true;
+				this.video.play().catch(() => {});
+				this.opts.onChange();
+			}
+		});
+	}
+
+	setRate(rate: number): void {
+		this.userRate = rate;
+		this.correcting = 0;
+		this.video.defaultPlaybackRate = rate;
+		this.video.playbackRate = rate;
+		this.opts.onChange();
+	}
+
+	qualities(): string[] {
+		return (this.hls?.levels ?? []).map((l) =>
+			qualityLabel(l.height, l.frameRate),
+		);
+	}
+
+	/** The saved preference ("auto" or a label) and the quality actually playing. */
+	quality(): { selected: string; playing: string | null } {
+		const level = this.hls?.levels[this.hls.currentLevel];
+		return {
+			selected: this.qualityPref,
+			playing: level ? qualityLabel(level.height, level.frameRate) : null,
+		};
+	}
+
+	setQuality(pref: string): void {
+		this.qualityPref = pref;
+		this.liveAutoCap = null;
+		this.applyQuality();
+		this.opts.onChange();
+	}
+
+	// ── sources ─────────────────────────────────────────────────────────────
+
+	private load(
+		mode: Mode,
+		startDate: number | null,
+		paused = this.hls !== null && this.video.paused,
+	): void {
+		const url = mode === "live" ? this.liveUrl : this.recordingUrl;
+		if (!url || this.destroyed) return;
+		this.destroyHls();
+		const session = ++this.session;
+		this.mode = mode;
+		this.pendingStart = startDate;
+		this.awaitingStart = true;
+		this.lowLatency = false;
+		this.followLive = mode === "live";
+		this.loadedAt = Date.now();
+		this.stalls = [];
+		this.correcting = 0;
+		this.video.playbackRate = this.userRate;
+		log.debug(`kick player: loading ${mode}`, startDate && new Date(startDate));
+
+		const hls = new Hls({
+			pLoader: createPlaylistLoader({
+				transform: (text, timing) => this.rewrite(text, timing, session),
+				fetchManifest: mode === "live" ? (u) => gmGetText(u) : undefined,
+			}),
+			// Play live segments while they're still downloading (they arrive in real time).
+			progressive: mode === "live",
+			liveSyncDuration: LIVE_SYNC_S,
+			backBufferLength: 90,
+			enableWebVTT: false,
+			enableIMSC1: false,
+			enableCEA708Captions: false,
+		});
+		this.hls = hls;
+		hls.on(Hls.Events.MANIFEST_PARSED, () => {
+			this.applyQuality();
+			this.opts.onChange();
+		});
+		hls.on(Hls.Events.LEVEL_LOADED, (_e, data) =>
+			this.onLevelLoaded(data.details),
+		);
+		hls.on(Hls.Events.LEVEL_SWITCHED, () => this.opts.onChange());
+		hls.on(Hls.Events.ERROR, (_e, data) => this.onError(hls, data));
+		hls.loadSource(url);
+		hls.attachMedia(this.video);
+		if (!paused) this.play();
+		this.opts.onChange();
+	}
+
+	private destroyHls(): void {
+		this.session++;
+		this.hls?.destroy();
+		this.hls = null;
+	}
+
+	private rewrite(
+		text: string,
+		timing: RequestTiming | null,
+		session: number,
+	): string {
+		if (session !== this.session) return text;
+		if (timing) this.clock.observe(text, timing.sent, timing.firstByte);
+		if (!isMediaPlaylist(text)) return text;
+
+		const live = this.mode === "live";
+		// Low latency needs the server clock to place the start position.
+		if (live && serverTimeOf(text) !== null && this.clock.synced)
+			this.lowLatency = true;
+
+		let startDate: number | null = null;
+		if (this.awaitingStart) {
+			this.awaitingStart = false;
+			startDate = this.pendingStart;
+			if (live && this.lowLatency) {
+				// A requested position too close to expiring from the live window would bounce straight
+				// back to the recording; start at the live target instead.
+				const oldest = parseSegments(text)[0]?.date ?? null;
+				const roomy =
+					startDate !== null &&
+					oldest !== null &&
+					startDate >= oldest + LIVE_MIN_START_OFFSET_S * 1000;
+				if (!roomy) startDate = this.liveTargetDate();
+			}
+		}
+		return rewritePlaylist(text, {
+			stripEndlist: !live && this.isLive,
+			expandPrefetch: live && this.lowLatency,
+			startDate,
+			minStartOffset:
+				live && !this.lowLatency && startDate !== null
+					? LIVE_MIN_START_OFFSET_S
+					: 0,
+		});
+	}
+
+	private onLevelLoaded(details: LevelDetails): void {
+		const first = details.fragments[0];
+		const last = details.fragments.at(-1);
+		if (last?.programDateTime == null) return;
+		const end = last.programDateTime + last.duration * 1000;
+
+		if (this.mode === "live") {
+			this.edgeOffset = Date.now() - end;
+		} else {
+			this.recordingEnd = end;
+			if (first?.programDateTime != null)
+				this.streamStart = first.programDateTime;
+			this.edgeOffset ??= Date.now() - end;
+		}
+		this.networkRetries = 0;
+		this.opts.onChange();
+	}
+
+	private onError(hls: Hls, data: ErrorData): void {
+		if (!data.fatal || hls !== this.hls) return;
+		log.warn(`kick player: ${this.mode} ${data.type} ${data.details}`);
+
+		if (
+			data.type === Hls.ErrorTypes.MEDIA_ERROR &&
+			this.mediaRecoveries < MAX_MEDIA_RECOVERIES
+		) {
+			this.mediaRecoveries++;
+			hls.recoverMediaError();
+			return;
+		}
+
+		if (
+			data.type === Hls.ErrorTypes.NETWORK_ERROR &&
+			this.networkRetries < MAX_NETWORK_RETRIES
+		) {
+			this.networkRetries++;
+			const pos = this.positionDate();
+			if (this.mode === "dvr") {
+				window.setTimeout(() => {
+					if (hls === this.hls) hls.startLoad();
+				}, 2000 * this.networkRetries);
+				return;
+			}
+			// The live playlist is signed and expires; ask Kick for a fresh one.
+			const follow = this.followLive;
+			this.opts
+				.refreshLiveUrl()
+				.catch(() => null)
+				.then((url) => {
+					if (hls !== this.hls || this.destroyed) return;
+					if (url) {
+						this.liveUrl = url;
+						this.load("live", follow ? null : pos);
+					} else if (this.recordingUrl) {
+						this.load("dvr", pos);
+					} else {
+						this.fail();
+					}
+				});
+			return;
+		}
+
+		this.fail();
+	}
+
+	private fail(): void {
+		this.destroyHls();
+		this.opts.onError("Playback failed");
+	}
+
+	/**
+	 * Picks the level. On the live feed, Auto can't rely on hls.js's bandwidth estimate: segments
+	 * still being produced take their full duration to download however fast the connection is.
+	 * There, Auto picks by player size and steps down only after stalls.
+	 */
+	private applyQuality(): void {
+		const hls = this.hls;
+		if (!hls?.levels.length) return;
+		if (this.qualityPref !== AUTO) {
+			const index = pickQuality(this.qualities(), this.qualityPref);
+			if (index >= 0 && (hls.autoLevelEnabled || hls.currentLevel !== index))
+				hls.currentLevel = index;
+			return;
+		}
+		if (this.mode === "dvr") {
+			if (!hls.autoLevelEnabled) hls.currentLevel = -1;
+			return;
+		}
+		const heights = hls.levels.map((l) =>
+			this.liveAutoCap === null || l.height <= this.liveAutoCap ? l.height : 0,
+		);
+		const playerHeight = this.video.clientHeight * window.devicePixelRatio;
+		const index = pickLevelForHeight(heights, playerHeight || Infinity);
+		if (index >= 0 && hls.currentLevel !== index) hls.currentLevel = index;
+	}
+
+	private readonly onWaiting = (): void => {
+		const hls = this.hls;
+		if (
+			!hls ||
+			this.mode !== "live" ||
+			this.video.seeking ||
+			Date.now() - this.loadedAt < STARTUP_GRACE_MS
+		)
+			return;
+		const now = Date.now();
+
+		// First suspect a buffer that's too thin for the CDN's bursts: hold more of it.
+		if (this.lowLatency && this.liveTarget < LIVE_TARGET_MAX_S) {
+			this.liveTarget = Math.min(
+				LIVE_TARGET_MAX_S,
+				this.liveTarget + LIVE_TARGET_STEP_S,
+			);
+			this.lastStallAt = now;
+			log.debug(`kick player: stalled, target latency ${this.liveTarget}s`);
+			return;
+		}
+		this.lastStallAt = now;
+
+		if (this.qualityPref !== AUTO) return;
+		this.stalls = this.stalls.filter((t) => now - t < STALL_WINDOW_MS);
+		this.stalls.push(now);
+		if (this.stalls.length < STALLS_TO_DOWNGRADE) return;
+
+		const current = hls.levels[hls.currentLevel]?.height ?? Infinity;
+		const lower = hls.levels
+			.map((l, i) => ({ h: l.height, i }))
+			.filter((l) => l.h < current)
+			.sort((a, b) => b.h - a.h)[0];
+		if (!lower) return;
+		log.debug(`kick player: stalling, stepping down to ${lower.h}p`);
+		this.stalls = [];
+		this.liveAutoCap = lower.h;
+		hls.nextLevel = lower.i;
+	};
+
+	private readonly onPause = (): void => {
+		// A paused viewer has chosen to fall behind; don't drag them back on resume.
+		// (Ignore the pause that swapping sources can cause.)
+		if (this.hls && Date.now() - this.loadedAt > 1000) this.followLive = false;
+	};
+
+	// ── helpers ─────────────────────────────────────────────────────────────
+
+	private liveTargetDate(): number {
+		return this.clock.now() - this.liveTarget * 1000;
+	}
+
+	private segments(): Segment[] {
+		return (this.hls?.latestLevelDetails?.fragments ?? []).map((f) => ({
+			start: f.start,
+			duration: f.duration,
+			date: f.programDateTime,
+		}));
+	}
+
+	/** Server-clock ms on screen. Unknown until a frame is shown: hls.js would report the playlist's start. */
+	private positionDate(): number | null {
+		if (this.video.readyState < HTMLMediaElement.HAVE_CURRENT_DATA) return null;
+		return this.hls?.playingDate?.getTime() ?? null;
+	}
+
+	private edgeDate(): number | null {
+		if (this.isLive) {
+			if (this.clock.synced) return this.liveTargetDate();
+			if (this.edgeOffset !== null) return Date.now() - this.edgeOffset;
+		}
+		return this.recordingEnd;
+	}
+
+	private bufferAhead(): number {
+		const { buffered, currentTime } = this.video;
+		for (let i = 0; i < buffered.length; i++) {
+			if (buffered.start(i) <= currentTime && currentTime <= buffered.end(i))
+				return buffered.end(i) - currentTime;
+		}
+		return 0;
+	}
+
+	/** Holds the live latency at its target by nudging the speed, or jumping when far off. */
+	private controlLatency(): void {
+		const latency = this.latency();
+		const error = latency === null ? Infinity : latency - this.liveTarget;
+
+		if (this.userRate !== 1) {
+			// Can't play faster than the stream is produced: back to normal on reaching live.
+			if (this.userRate > 1 && (error <= 0.3 || this.bufferAhead() < 1)) {
+				this.setRate(1);
+				this.followLive = true;
+			}
+			return;
+		}
+		if (!this.followLive || !this.lowLatency || latency === null) {
+			this.setCorrection(0);
+			return;
+		}
+
+		const now = Date.now();
+		if (
+			this.liveTarget > LIVE_TARGET_MIN_S &&
+			now - this.lastStallAt > LIVE_TARGET_RELAX_MS
+		) {
+			this.liveTarget = Math.max(
+				LIVE_TARGET_MIN_S,
+				this.liveTarget - LIVE_TARGET_STEP_S,
+			);
+			this.lastStallAt = now;
+		}
+
+		const ahead = this.bufferAhead();
+		if (error > JUMP_THRESHOLD_S && ahead > error + 0.5) {
+			this.setCorrection(0);
+			this.video.currentTime += error;
+			return;
+		}
+
+		let next = this.correcting;
+		if (
+			next === 1 &&
+			(error <= CORRECTION_DONE_S || ahead < MIN_BUFFER_TO_CATCH_UP_S)
+		)
+			next = 0;
+		else if (next === -1 && error >= -CORRECTION_DONE_S) next = 0;
+		else if (next === 0) {
+			if (error > CORRECTION_START_S && ahead > MIN_BUFFER_TO_CATCH_UP_S)
+				next = 1;
+			else if (error < -CORRECTION_START_S) next = -1;
+		}
+		this.setCorrection(next);
+	}
+
+	/** Applies a latency correction; only touches the speed when the correction changes. */
+	private setCorrection(next: -1 | 0 | 1): void {
+		if (next === this.correcting) return;
+		this.correcting = next;
+		this.video.playbackRate =
+			next === 1 ? CATCH_UP_RATE : next === -1 ? SLOW_DOWN_RATE : this.userRate;
+	}
+
+	/** Runs the latency controller and switches sources at the live window's edges. */
+	private tick(): void {
+		if (!this.hls) return;
+		const pos = this.positionDate();
+		const settled = Date.now() - this.loadedAt > STARTUP_GRACE_MS;
+
+		if (pos !== null && settled && this.mode === "live" && this.recordingUrl) {
+			const oldest = this.segments()[0]?.date;
+			if (oldest != null && pos < oldest + LIVE_LEAVE_MARGIN_MS) {
+				this.load("dvr", pos);
+				return;
+			}
+		}
+
+		if (
+			pos !== null &&
+			settled &&
+			this.mode === "dvr" &&
+			this.isLive &&
+			!this.video.paused &&
+			this.userRate >= 1 &&
+			this.recordingEnd !== null &&
+			pos > this.recordingEnd - DVR_CATCHUP_MARGIN_MS
+		) {
+			this.load("live", pos);
+			return;
+		}
+
+		if (this.mode === "live" && !this.video.paused) this.controlLatency();
+		this.opts.onChange();
+	}
+}
