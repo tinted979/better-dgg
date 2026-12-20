@@ -3,7 +3,9 @@
 	"version": "0.1.0",
 	"private": true,
 	"description": "Tampermonkey userscript that adds/changes functionality on destiny.gg",
+	"license": "MIT",
 	"repository": "https://github.com/tinted979/better-dgg",
+	"bugs": "https://github.com/tinted979/better-dgg/issues",
 	"type": "module",
 	"scripts": {
 		"dev": "vite",
