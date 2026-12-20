@@ -28,9 +28,10 @@ Tampermonkey userscript (TypeScript, Vite 8 + vite-plugin-monkey) that adds/chan
 ## Releases and updates
 
 - `main` only accepts squash-merged PRs that pass the `check` job, so releases go through a PR:
-  1. On a branch: `pnpm version patch|minor|major --no-git-tag-version`, commit as `chore: release vX.Y.Z`, open a PR and merge it.
-  2. Once CI has passed on the merge commit: `git switch main && git pull`, then `git tag vX.Y.Z && git push origin vX.Y.Z`.
-- Tag rulesets: only admins can create `v*` tags, the tagged commit must have passed `check`, and release tags can't be moved or deleted. `.github/workflows/release.yml` checks the tag is on `main` and matches `package.json`, runs `pnpm check`, builds and attaches `better-dgg.user.js` + `better-dgg.meta.js` to a GitHub release.
+  1. On a branch: `pnpm version patch|minor|major --no-git-tag-version` (or edit `version` in `package.json` on github.com), commit as `chore: release vX.Y.Z`, open a PR and merge it.
+  2. Once CI has passed on the merge commit, either run **Actions → Release → Run workflow** on `main` (or `gh workflow run release.yml --ref main`), or tag by hand: `git switch main && git pull`, then `git tag vX.Y.Z && git push origin vX.Y.Z`.
+- Tag ruleset ("Release Rules"): the commit a `v*` tag points to must have passed `check`, and release tags can't be moved or deleted. Creating them isn't restricted to admins, because the Run workflow path creates them with the workflow's token (GitHub Actions can't bypass rulesets on a personal repo).
+- `.github/workflows/release.yml` checks the commit is on `main` and the version matches `package.json`, runs `pnpm check`, builds and attaches `better-dgg.user.js` + `better-dgg.meta.js` to a GitHub release. A manual run also checks the version isn't released yet and CI passed, and creates the tag with the release, so nothing is published unless every check passes. Don't publish releases from the Releases page: the workflow would then fail to create the release and no files would be attached.
 - `@version` comes from `package.json`. `@updateURL`/`@downloadURL` point at `releases/latest/download/` and are only set for `vite build`, so the `pnpm dev` loader never gets replaced by a release. Tampermonkey only updates when `@version` increases.
 - The menu's "Check for updates" entry opens `GM_info.script.downloadURL` so Tampermonkey shows its update page.
 - `.github/workflows/ci.yml` runs `pnpm check` and `pnpm build` on pushes to `main` and on PRs.
