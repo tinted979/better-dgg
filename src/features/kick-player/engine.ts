@@ -4,6 +4,7 @@ import { log } from "../../lib/log";
 import { gmGetText } from "../../lib/request";
 import { ServerClock } from "./clock";
 import { createPlaylistLoader, type RequestTiming } from "./loader";
+import { MaxWindow } from "./max-window";
 import {
 	isMediaPlaylist,
 	parseSegments,
@@ -22,14 +23,32 @@ export type Mode = "live" | "dvr";
 export const AUTO = "auto";
 
 /**
- * Latency (seconds behind Kick's server clock) held on the live feed. It starts low and rises a
- * step with each stall, since the CDN delivers in bursts and a thin buffer runs dry, then eases
- * back down after a while without stalls. Capped to stay under 3s.
+ * Latency (seconds behind Kick's server clock) held on the live feed. It's measured rather than
+ * fixed: the newest buffered frame lags the server by a delivery delay that varies with the CDN
+ * edge, quality and Kick's packaging, and grows in bursts as chunks arrive. The target is the
+ * worst delivery delay over the last DELAY_WINDOW_MS plus a safety buffer, so the buffer never
+ * runs dry. Until the window has filled, the previous (or initial) target is used.
+ *
+ * Latency and delivery delay share the server-clock estimate, so its error cancels out: holding
+ * the target amounts to holding a buffer, which is measured locally.
  */
-const LIVE_TARGET_MIN_S = 2;
-const LIVE_TARGET_MAX_S = 2.75;
-const LIVE_TARGET_STEP_S = 0.25;
-const LIVE_TARGET_RELAX_MS = 120_000;
+const LIVE_TARGET_INITIAL_S = 2;
+const LIVE_TARGET_MIN_S = 1;
+/** Far enough that a slow feed never ends up below its own delivery delay. */
+const LIVE_TARGET_MAX_S = 10;
+/** Long enough to span a few segment boundaries, where delivery pauses. */
+const DELAY_WINDOW_MS = 15_000;
+/**
+ * Buffer kept on top of the worst delivery delay. Firefox resets its decoders whenever playback
+ * reaches the end of the buffer, so it shouldn't get close. Each stall adds a step, eased back
+ * after a while without one.
+ */
+const SAFETY_MIN_S = 0.5;
+const SAFETY_MAX_S = 1.5;
+const SAFETY_STEP_S = 0.25;
+const SAFETY_RELAX_MS = 120_000;
+/** Stop speeding up if the buffer gets this thin, whatever the target says. */
+const BUFFER_FLOOR_S = 0.3;
 /** Playback within this many seconds of the target counts as live. */
 const AT_LIVE_SLACK_S = 1.5;
 /**
@@ -38,10 +57,14 @@ const AT_LIVE_SLACK_S = 1.5;
  */
 const CORRECTION_START_S = 0.6;
 const CORRECTION_DONE_S = 0.1;
-const CATCH_UP_RATE = 1.05;
-const SLOW_DOWN_RATE = 0.95;
-/** Don't speed up with less than this buffered; it would stall. */
-const MIN_BUFFER_TO_CATCH_UP_S = 0.8;
+/**
+ * Corrections resample instead of time-stretching (`preservesPitch = false`), which avoids the
+ * clicks and warble of pitch correction; at ±3% the pitch shift is about half a semitone.
+ */
+const CATCH_UP_RATE = 1.03;
+const SLOW_DOWN_RATE = 0.97;
+/** Minimum time at normal speed between corrections, so the speed can't flap. */
+const CORRECTION_COOLDOWN_MS = 5_000;
 /** Further than this behind the target with enough buffered, jump instead of speeding up. */
 const JUMP_THRESHOLD_S = 4;
 /** Leave the live feed for the recording when playback gets this close to its oldest segment. */
@@ -101,10 +124,15 @@ export class KickEngine {
 	private lowLatency = false;
 	/** Keep latency at the target. Off once the viewer pauses or seeks back on their own. */
 	private followLive = false;
-	private liveTarget = LIVE_TARGET_MIN_S;
+	private liveTarget = LIVE_TARGET_INITIAL_S;
+	/** Seconds between the server clock and the newest buffered frame, over the recent window. */
+	private readonly deliveryDelay = new MaxWindow(DELAY_WINDOW_MS);
+	private safety = SAFETY_MIN_S;
 	private lastStallAt = 0;
 	/** Current latency correction: speeding up (1), slowing down (-1) or none (0). */
 	private correcting: -1 | 0 | 1 = 0;
+	private correctionEndedAt = 0;
+	private lastDebugAt = 0;
 	private pendingStart: number | null = null;
 	private awaitingStart = false;
 	private loadedAt = 0;
@@ -261,6 +289,7 @@ export class KickEngine {
 	setRate(rate: number): void {
 		this.userRate = rate;
 		this.correcting = 0;
+		this.video.preservesPitch = true;
 		this.video.defaultPlaybackRate = rate;
 		this.video.playbackRate = rate;
 		this.opts.onChange();
@@ -306,7 +335,10 @@ export class KickEngine {
 		this.followLive = mode === "live";
 		this.loadedAt = Date.now();
 		this.stalls = [];
+		// A new session can be served from elsewhere: measure its delivery afresh.
+		this.deliveryDelay.clear();
 		this.correcting = 0;
+		this.video.preservesPitch = true;
 		this.video.playbackRate = this.userRate;
 		log.debug(`kick player: loading ${mode}`, startDate && new Date(startDate));
 
@@ -493,13 +525,14 @@ export class KickEngine {
 		const now = Date.now();
 
 		// First suspect a buffer that's too thin for the CDN's bursts: hold more of it.
-		if (this.lowLatency && this.liveTarget < LIVE_TARGET_MAX_S) {
+		if (this.lowLatency && this.safety < SAFETY_MAX_S) {
+			this.safety = Math.min(SAFETY_MAX_S, this.safety + SAFETY_STEP_S);
 			this.liveTarget = Math.min(
 				LIVE_TARGET_MAX_S,
-				this.liveTarget + LIVE_TARGET_STEP_S,
+				this.liveTarget + SAFETY_STEP_S,
 			);
 			this.lastStallAt = now;
-			log.debug(`kick player: stalled, target latency ${this.liveTarget}s`);
+			log.debug(`kick player: stalled, safety buffer ${this.safety}s`);
 			return;
 		}
 		this.lastStallAt = now;
@@ -564,10 +597,49 @@ export class KickEngine {
 		return 0;
 	}
 
+	/** Samples the delivery delay and derives the live target from it (see LIVE_TARGET_INITIAL_S). */
+	private updateLiveTarget(latency: number | null, now: number): void {
+		if (
+			this.safety > SAFETY_MIN_S &&
+			now - this.lastStallAt > SAFETY_RELAX_MS
+		) {
+			this.safety = Math.max(SAFETY_MIN_S, this.safety - SAFETY_STEP_S);
+			this.lastStallAt = now;
+		}
+		// Off the live position, the buffer ahead may end at a gap rather than at the newest frame.
+		// Mid-seek, the buffer around the new position isn't known yet.
+		if (
+			!this.followLive ||
+			!this.lowLatency ||
+			latency === null ||
+			this.video.seeking
+		)
+			return;
+		this.deliveryDelay.push(now, latency - this.bufferAhead());
+		const worst = this.deliveryDelay.max();
+		if (worst === null || !this.deliveryDelay.full(now)) return;
+		this.liveTarget = Math.min(
+			LIVE_TARGET_MAX_S,
+			Math.max(LIVE_TARGET_MIN_S, worst + this.safety),
+		);
+	}
+
 	/** Holds the live latency at its target by nudging the speed, or jumping when far off. */
 	private controlLatency(): void {
+		const now = Date.now();
 		const latency = this.latency();
+		this.updateLiveTarget(latency, now);
 		const error = latency === null ? Infinity : latency - this.liveTarget;
+		if (now - this.lastDebugAt > 5000) {
+			this.lastDebugAt = now;
+			const s = (v: number | null) => v?.toFixed(2) ?? "-";
+			log.debug(
+				`kick player: latency ${s(latency)} target ${s(this.liveTarget)}` +
+					` (worst delay ${s(this.deliveryDelay.max())} + safety ${s(this.safety)},` +
+					` measured ${this.deliveryDelay.full(now)})` +
+					` ahead ${s(this.bufferAhead())} rate ${this.video.playbackRate}`,
+			);
+		}
 
 		if (this.userRate !== 1) {
 			// Can't play faster than the stream is produced: back to normal on reaching live.
@@ -582,18 +654,6 @@ export class KickEngine {
 			return;
 		}
 
-		const now = Date.now();
-		if (
-			this.liveTarget > LIVE_TARGET_MIN_S &&
-			now - this.lastStallAt > LIVE_TARGET_RELAX_MS
-		) {
-			this.liveTarget = Math.max(
-				LIVE_TARGET_MIN_S,
-				this.liveTarget - LIVE_TARGET_STEP_S,
-			);
-			this.lastStallAt = now;
-		}
-
 		const ahead = this.bufferAhead();
 		if (error > JUMP_THRESHOLD_S && ahead > error + 0.5) {
 			this.setCorrection(0);
@@ -602,15 +662,15 @@ export class KickEngine {
 		}
 
 		let next = this.correcting;
-		if (
-			next === 1 &&
-			(error <= CORRECTION_DONE_S || ahead < MIN_BUFFER_TO_CATCH_UP_S)
-		)
+		if (next === 1 && (error <= CORRECTION_DONE_S || ahead < BUFFER_FLOOR_S))
 			next = 0;
 		else if (next === -1 && error >= -CORRECTION_DONE_S) next = 0;
-		else if (next === 0) {
-			if (error > CORRECTION_START_S && ahead > MIN_BUFFER_TO_CATCH_UP_S)
-				next = 1;
+		else if (
+			next === 0 &&
+			now - this.correctionEndedAt > CORRECTION_COOLDOWN_MS
+		) {
+			// The buffer must hold the gap; until the target is measured it may be out of reach.
+			if (error > CORRECTION_START_S && ahead - error >= this.safety) next = 1;
 			else if (error < -CORRECTION_START_S) next = -1;
 		}
 		this.setCorrection(next);
@@ -619,7 +679,9 @@ export class KickEngine {
 	/** Applies a latency correction; only touches the speed when the correction changes. */
 	private setCorrection(next: -1 | 0 | 1): void {
 		if (next === this.correcting) return;
+		if (next === 0) this.correctionEndedAt = Date.now();
 		this.correcting = next;
+		this.video.preservesPitch = next === 0;
 		this.video.playbackRate =
 			next === 1 ? CATCH_UP_RATE : next === -1 ? SLOW_DOWN_RATE : this.userRate;
 	}
