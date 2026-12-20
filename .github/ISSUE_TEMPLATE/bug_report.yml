@@ -1,0 +1,67 @@
+name: Bug report
+description: Something in Better DGG doesn't work as expected.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting! Please check that the bug still happens on the [latest release](https://github.com/tinted979/better-dgg/releases/latest) and that it isn't already reported.
+        For security problems, use [private vulnerability reporting](https://github.com/tinted979/better-dgg/security/advisories/new) instead.
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: What went wrong, and what did you expect to happen instead?
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Open https://www.destiny.gg/bigscreen
+        2. ...
+    validations:
+      required: true
+  - type: dropdown
+    id: page
+    attributes:
+      label: Where does it happen?
+      multiple: true
+      options:
+        - Chat embedded in the site (e.g. bigscreen)
+        - Standalone chat (/embed/chat)
+        - Other destiny.gg page
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Better DGG version
+      description: Shown in the Tampermonkey dashboard.
+      placeholder: 0.1.0
+    validations:
+      required: true
+  - type: dropdown
+    id: manager
+    attributes:
+      label: Userscript manager
+      options:
+        - Tampermonkey
+        - Violentmonkey
+        - Other
+    validations:
+      required: true
+  - type: input
+    id: browser
+    attributes:
+      label: Browser and version
+      placeholder: Firefox 150
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Console errors
+      description: Any errors in the browser console (F12). Leave empty if there are none.
+      render: text

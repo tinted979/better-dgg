@@ -27,7 +27,10 @@ Tampermonkey userscript (TypeScript, Vite 8 + vite-plugin-monkey) that adds/chan
 
 ## Releases and updates
 
-- Release: `pnpm version patch|minor|major` (bumps `package.json`, commits, tags `vX.Y.Z`), then `git push --follow-tags`. `.github/workflows/release.yml` checks the tag matches `package.json`, runs `pnpm check`, builds and attaches `better-dgg.user.js` + `better-dgg.meta.js` to a GitHub release.
+- `main` only accepts squash-merged PRs that pass the `check` job, so releases go through a PR:
+  1. On a branch: `pnpm version patch|minor|major --no-git-tag-version`, commit as `chore: release vX.Y.Z`, open a PR and merge it.
+  2. Once CI has passed on the merge commit: `git switch main && git pull`, then `git tag vX.Y.Z && git push origin vX.Y.Z`.
+- Tag rulesets: only admins can create `v*` tags, the tagged commit must have passed `check`, and release tags can't be moved or deleted. `.github/workflows/release.yml` checks the tag is on `main` and matches `package.json`, runs `pnpm check`, builds and attaches `better-dgg.user.js` + `better-dgg.meta.js` to a GitHub release.
 - `@version` comes from `package.json`. `@updateURL`/`@downloadURL` point at `releases/latest/download/` and are only set for `vite build`, so the `pnpm dev` loader never gets replaced by a release. Tampermonkey only updates when `@version` increases.
 - The menu's "Check for updates" entry opens `GM_info.script.downloadURL` so Tampermonkey shows its update page.
 - `.github/workflows/ci.yml` runs `pnpm check` and `pnpm build` on pushes to `main` and on PRs.

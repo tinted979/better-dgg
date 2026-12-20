@@ -14,3 +14,7 @@ Features can be toggled from the same menu.
 ## Development
 
 See [AGENTS.md](AGENTS.md) for commands, architecture and the release process.
+
+## License
+
+[MIT](LICENSE)
