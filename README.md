@@ -9,7 +9,12 @@ Tampermonkey userscript that adds and changes functionality on [destiny.gg](http
 
 Tampermonkey checks for new versions automatically. To check right away, use **🔄 Check for updates** in the script's Tampermonkey menu.
 
-Features can be toggled from the same menu.
+## Features
+
+- Better Kick player:
+  - Video quality selector
+  - Live catchup
+  - Playback speed (0.25x to 2.0x)
 
 ## Development
 
