@@ -38,6 +38,8 @@ const LIVE_TARGET_MIN_S = 1;
 const LIVE_TARGET_MAX_S = 10;
 /** Long enough to span a few segment boundaries, where delivery pauses. */
 const DELAY_WINDOW_MS = 15_000;
+/** Longer than the 1s that browsers slow timers down to in background tabs. */
+const DELAY_MAX_GAP_MS = 5_000;
 /**
  * Buffer kept on top of the worst delivery delay. Firefox resets its decoders whenever playback
  * reaches the end of the buffer, so it shouldn't get close. Each stall adds a step, eased back
@@ -78,10 +80,25 @@ const LIVE_SYNC_S = 6;
 /** Auto quality on the live feed steps down after this many stalls within the window. */
 const STALLS_TO_DOWNGRADE = 2;
 const STALL_WINDOW_MS = 20_000;
+/**
+ * Smooth playback needed before Auto tries the next quality up again. Doubles with every try, so
+ * a connection that can't keep up isn't tested over and over.
+ */
+const STALL_CAP_HOLD_MS = 120_000;
+const STALL_CAP_HOLD_MAX_MS = 1_800_000;
+/** Let the player's size settle (fullscreen transitions, dragging) before re-picking the quality. */
+const RESIZE_SETTLE_MS = 1_000;
 /** Stalls this soon after loading a source are just startup. */
 const STARTUP_GRACE_MS = 5_000;
-const MAX_NETWORK_RETRIES = 3;
+/** A pause shorter than this isn't a choice to fall behind; double-clicking for fullscreen makes one. */
+const BRIEF_PAUSE_MS = 1_000;
+/** Network errors are retried until something plays, waiting twice as long each time up to this. */
+const NETWORK_RETRY_MAX_MS = 15_000;
+/** Tell the viewer once this many retries in a row have failed. */
+const RETRIES_BEFORE_NOTICE = 3;
+/** Give up when decoding fails more often than this within the window. */
 const MAX_MEDIA_RECOVERIES = 2;
+const MEDIA_RECOVERY_WINDOW_MS = 60_000;
 
 export interface EngineOptions {
 	video: HTMLVideoElement;
@@ -89,9 +106,9 @@ export interface EngineOptions {
 	/** Fallback start of the stream (ms) until the recording gives an exact one. */
 	startTime: number | null;
 	quality: string;
+	/** Resolves to null when Kick has no live playlist to offer; rejects when Kick can't be reached. */
 	refreshLiveUrl: () => Promise<string | null>;
 	onChange: () => void;
-	onError: (message: string) => void;
 }
 
 export interface Timeline {
@@ -107,6 +124,8 @@ export class KickEngine {
 	mode: Mode = "live";
 	/** Set when the browser refused autoplay with sound and playback started muted instead. */
 	autoMuted = false;
+	/** Shown to the viewer while playback is broken. */
+	error: string | null = null;
 
 	private readonly video: HTMLVideoElement;
 	private readonly clock = new ServerClock();
@@ -124,9 +143,14 @@ export class KickEngine {
 	private lowLatency = false;
 	/** Keep latency at the target. Off once the viewer pauses or seeks back on their own. */
 	private followLive = false;
+	/** Resuming before this time (ms) goes back to following live (see BRIEF_PAUSE_MS). */
+	private refollowUntil = 0;
 	private liveTarget = LIVE_TARGET_INITIAL_S;
 	/** Seconds between the server clock and the newest buffered frame, over the recent window. */
-	private readonly deliveryDelay = new MaxWindow(DELAY_WINDOW_MS);
+	private readonly deliveryDelay = new MaxWindow(
+		DELAY_WINDOW_MS,
+		DELAY_MAX_GAP_MS,
+	);
 	private safety = SAFETY_MIN_S;
 	private lastStallAt = 0;
 	/** Current latency correction: speeding up (1), slowing down (-1) or none (0). */
@@ -135,13 +159,22 @@ export class KickEngine {
 	private lastDebugAt = 0;
 	private pendingStart: number | null = null;
 	private awaitingStart = false;
+	/** Server-clock ms last playing or asked for: where to resume after an error. */
+	private resumeDate: number | null = null;
 	private loadedAt = 0;
 	private stalls: number[] = [];
 	/** Auto quality cap on the live feed after repeated stalls. */
 	private liveAutoCap: number | null = null;
+	/** When to raise the cap, and how long to wait for that after a stall. */
+	private raiseCapAt = 0;
+	private capHold = STALL_CAP_HOLD_MS;
 	private session = 0;
 	private networkRetries = 0;
-	private mediaRecoveries = 0;
+	private retryTimer = 0;
+	/** Times (ms) of recent media error recoveries. */
+	private mediaRecoveries: number[] = [];
+	private readonly resizeObserver: ResizeObserver;
+	private resizeTimer = 0;
 	private readonly timer: number;
 	private destroyed = false;
 
@@ -153,6 +186,15 @@ export class KickEngine {
 		this.timer = window.setInterval(() => this.tick(), 250);
 		this.video.addEventListener("waiting", this.onWaiting);
 		this.video.addEventListener("pause", this.onPause);
+		this.video.addEventListener("play", this.onPlay);
+		this.resizeObserver = new ResizeObserver(() => {
+			window.clearTimeout(this.resizeTimer);
+			this.resizeTimer = window.setTimeout(
+				() => this.raiseAutoQuality(),
+				RESIZE_SETTLE_MS,
+			);
+		});
+		this.resizeObserver.observe(this.video);
 	}
 
 	start(): void {
@@ -162,8 +204,11 @@ export class KickEngine {
 	destroy(): void {
 		this.destroyed = true;
 		window.clearInterval(this.timer);
+		window.clearTimeout(this.resizeTimer);
+		this.resizeObserver.disconnect();
 		this.video.removeEventListener("waiting", this.onWaiting);
 		this.video.removeEventListener("pause", this.onPause);
+		this.video.removeEventListener("play", this.onPlay);
 		this.destroyHls();
 	}
 
@@ -189,7 +234,7 @@ export class KickEngine {
 		if (isLive === this.isLive) return;
 		this.isLive = isLive;
 		if (!isLive && this.mode === "live" && this.recordingUrl) {
-			this.load("dvr", this.positionDate());
+			this.load("dvr", this.positionDate() ?? this.resumeDate);
 		}
 		this.opts.onChange();
 	}
@@ -231,6 +276,8 @@ export class KickEngine {
 			return;
 		}
 		this.followLive = false;
+		this.refollowUntil = 0;
+		this.resumeDate = date;
 
 		const segments = this.segments();
 		const oldest = segments[0]?.date ?? null;
@@ -288,6 +335,8 @@ export class KickEngine {
 
 	setRate(rate: number): void {
 		this.userRate = rate;
+		// Slowing down is choosing to fall behind.
+		if (rate < 1) this.followLive = false;
 		this.correcting = 0;
 		this.video.preservesPitch = true;
 		this.video.defaultPlaybackRate = rate;
@@ -313,6 +362,7 @@ export class KickEngine {
 	setQuality(pref: string): void {
 		this.qualityPref = pref;
 		this.liveAutoCap = null;
+		this.capHold = STALL_CAP_HOLD_MS;
 		this.applyQuality();
 		this.opts.onChange();
 	}
@@ -331,14 +381,21 @@ export class KickEngine {
 		this.mode = mode;
 		this.pendingStart = startDate;
 		this.awaitingStart = true;
+		this.resumeDate = startDate;
 		this.lowLatency = false;
-		this.followLive = mode === "live";
+		// A requested position is where the viewer wants to be, not a delay to catch up on.
+		this.followLive = mode === "live" && startDate === null;
+		this.refollowUntil = 0;
+		// While retrying, the notice stays up until something plays.
+		if (this.networkRetries === 0) this.error = null;
 		this.loadedAt = Date.now();
 		this.stalls = [];
 		// A new session can be served from elsewhere: measure its delivery afresh.
 		this.deliveryDelay.clear();
 		this.correcting = 0;
 		this.video.preservesPitch = true;
+		// Attaching a source resets the speed to the default one.
+		this.video.defaultPlaybackRate = this.userRate;
 		this.video.playbackRate = this.userRate;
 		log.debug(`kick player: loading ${mode}`, startDate && new Date(startDate));
 
@@ -364,6 +421,11 @@ export class KickEngine {
 			this.onLevelLoaded(data.details),
 		);
 		hls.on(Hls.Events.LEVEL_SWITCHED, () => this.opts.onChange());
+		// Media arriving, not just a playlist, is what shows the connection works again.
+		hls.on(Hls.Events.FRAG_BUFFERED, () => {
+			this.networkRetries = 0;
+			this.error = null;
+		});
 		hls.on(Hls.Events.ERROR, (_e, data) => this.onError(hls, data));
 		hls.loadSource(url);
 		hls.attachMedia(this.video);
@@ -373,6 +435,7 @@ export class KickEngine {
 
 	private destroyHls(): void {
 		this.session++;
+		window.clearTimeout(this.retryTimer);
 		this.hls?.destroy();
 		this.hls = null;
 	}
@@ -403,7 +466,10 @@ export class KickEngine {
 					startDate !== null &&
 					oldest !== null &&
 					startDate >= oldest + LIVE_MIN_START_OFFSET_S * 1000;
-				if (!roomy) startDate = this.liveTargetDate();
+				if (!roomy) {
+					startDate = this.liveTargetDate();
+					this.followLive = true;
+				}
 			}
 		}
 		return rewritePlaylist(text, {
@@ -431,7 +497,6 @@ export class KickEngine {
 				this.streamStart = first.programDateTime;
 			this.edgeOffset ??= Date.now() - end;
 		}
-		this.networkRetries = 0;
 		this.opts.onChange();
 	}
 
@@ -439,52 +504,85 @@ export class KickEngine {
 		if (!data.fatal || hls !== this.hls) return;
 		log.warn(`kick player: ${this.mode} ${data.type} ${data.details}`);
 
-		if (
-			data.type === Hls.ErrorTypes.MEDIA_ERROR &&
-			this.mediaRecoveries < MAX_MEDIA_RECOVERIES
-		) {
-			this.mediaRecoveries++;
-			hls.recoverMediaError();
+		if (data.type === Hls.ErrorTypes.MEDIA_ERROR) this.recoverMedia(hls);
+		else if (data.type === Hls.ErrorTypes.NETWORK_ERROR) {
+			const status = data.response?.code ?? 0;
+			if (this.mode === "dvr" && status >= 400 && status < 500)
+				this.dropRecording();
+			else this.scheduleRetry(hls);
+		} else this.fail();
+	}
+
+	private recoverMedia(hls: Hls): void {
+		const now = Date.now();
+		this.mediaRecoveries = this.mediaRecoveries.filter(
+			(t) => now - t < MEDIA_RECOVERY_WINDOW_MS,
+		);
+		if (this.mediaRecoveries.length >= MAX_MEDIA_RECOVERIES) {
+			this.fail();
+			return;
+		}
+		this.mediaRecoveries.push(now);
+		// Recovering re-attaches the video, which pauses it and resets its speed.
+		const { paused } = this.video;
+		this.setCorrection(0);
+		hls.recoverMediaError();
+		if (!paused) this.play();
+	}
+
+	/** The recording is gone from the server: go back to the live feed. */
+	private dropRecording(): void {
+		this.recordingUrl = null;
+		if (this.isLive) this.load("live", null);
+		else this.fail();
+	}
+
+	/** Tries again after a fatal network error: at once, then less and less often. */
+	private scheduleRetry(hls: Hls): void {
+		const attempt = this.networkRetries++;
+		if (attempt >= RETRIES_BEFORE_NOTICE)
+			this.error = "Can't load the stream. Retrying…";
+		const delay =
+			attempt === 0 ? 0 : Math.min(NETWORK_RETRY_MAX_MS, 1000 * 2 ** attempt);
+		window.clearTimeout(this.retryTimer);
+		this.retryTimer = window.setTimeout(() => void this.retry(hls), delay);
+		this.opts.onChange();
+	}
+
+	private async retry(hls: Hls): Promise<void> {
+		const date = this.positionDate() ?? this.resumeDate;
+		if (this.mode === "dvr") {
+			// hls.js can only resume loading once it has the manifest.
+			if (hls.levels.length) hls.startLoad();
+			else this.load("dvr", date);
 			return;
 		}
 
-		if (
-			data.type === Hls.ErrorTypes.NETWORK_ERROR &&
-			this.networkRetries < MAX_NETWORK_RETRIES
-		) {
-			this.networkRetries++;
-			const pos = this.positionDate();
-			if (this.mode === "dvr") {
-				window.setTimeout(() => {
-					if (hls === this.hls) hls.startLoad();
-				}, 2000 * this.networkRetries);
-				return;
-			}
-			// The live playlist is signed and expires; ask Kick for a fresh one.
-			const follow = this.followLive;
-			this.opts
-				.refreshLiveUrl()
-				.catch(() => null)
-				.then((url) => {
-					if (hls !== this.hls || this.destroyed) return;
-					if (url) {
-						this.liveUrl = url;
-						this.load("live", follow ? null : pos);
-					} else if (this.recordingUrl) {
-						this.load("dvr", pos);
-					} else {
-						this.fail();
-					}
-				});
+		// The live playlist is signed and expires; ask Kick for a fresh one.
+		let url: string | null;
+		try {
+			url = await this.opts.refreshLiveUrl();
+		} catch (err) {
+			log.debug("kick player: couldn't refresh the live playlist", err);
+			if (hls === this.hls) this.scheduleRetry(hls);
 			return;
 		}
-
-		this.fail();
+		if (hls !== this.hls) return;
+		if (url) {
+			this.liveUrl = url;
+			this.load("live", this.followLive ? null : date);
+		} else if (this.recordingUrl) {
+			this.load("dvr", date);
+		} else {
+			this.fail();
+		}
 	}
 
 	private fail(): void {
+		this.networkRetries = 0;
+		this.error = "Playback failed";
 		this.destroyHls();
-		this.opts.onError("Playback failed");
+		this.opts.onChange();
 	}
 
 	/**
@@ -505,12 +603,45 @@ export class KickEngine {
 			if (!hls.autoLevelEnabled) hls.currentLevel = -1;
 			return;
 		}
+		const index = this.liveAutoLevel(hls);
+		if (index >= 0 && hls.currentLevel !== index) hls.currentLevel = index;
+	}
+
+	private liveAutoLevel(hls: Hls): number {
 		const heights = hls.levels.map((l) =>
 			this.liveAutoCap === null || l.height <= this.liveAutoCap ? l.height : 0,
 		);
 		const playerHeight = this.video.clientHeight * window.devicePixelRatio;
-		const index = pickLevelForHeight(heights, playerHeight || Infinity);
-		if (index >= 0 && hls.currentLevel !== index) hls.currentLevel = index;
+		return pickLevelForHeight(heights, playerHeight || Infinity);
+	}
+
+	/**
+	 * Moves Auto on the live feed up when the player has grown or the stall cap was raised. It
+	 * doesn't move down when the player shrinks: the connection has already proven it can keep up,
+	 * and every switch risks a stall.
+	 */
+	private raiseAutoQuality(): void {
+		const hls = this.hls;
+		if (!hls || this.mode !== "live" || this.qualityPref !== AUTO) return;
+		const index = this.liveAutoLevel(hls);
+		const target = hls.levels[index]?.height ?? 0;
+		const current = hls.levels[hls.loadLevel]?.height ?? Infinity;
+		// Unlike nextLevel, this plays out what's buffered instead of dropping it, which would stall.
+		if (target > current) hls.loadLevel = index;
+	}
+
+	/** Lifts the stall cap one quality at a time once playback has been smooth for long enough. */
+	private relaxStallCap(now: number): void {
+		const cap = this.liveAutoCap;
+		if (cap === null || now < this.raiseCapAt) return;
+		const higher = (this.hls?.levels ?? [])
+			.map((l) => l.height)
+			.filter((h) => h > cap);
+		const next = Math.min(...higher);
+		this.liveAutoCap = next < Math.max(...higher) ? next : null;
+		this.capHold = Math.min(STALL_CAP_HOLD_MAX_MS, this.capHold * 2);
+		this.raiseCapAt = now + this.capHold;
+		this.raiseAutoQuality();
 	}
 
 	private readonly onWaiting = (): void => {
@@ -523,6 +654,7 @@ export class KickEngine {
 		)
 			return;
 		const now = Date.now();
+		this.raiseCapAt = now + this.capHold;
 
 		// First suspect a buffer that's too thin for the CDN's bursts: hold more of it.
 		if (this.lowLatency && this.safety < SAFETY_MAX_S) {
@@ -557,7 +689,15 @@ export class KickEngine {
 	private readonly onPause = (): void => {
 		// A paused viewer has chosen to fall behind; don't drag them back on resume.
 		// (Ignore the pause that swapping sources can cause.)
-		if (this.hls && Date.now() - this.loadedAt > 1000) this.followLive = false;
+		const now = Date.now();
+		if (!this.hls || now - this.loadedAt <= 1000) return;
+		if (this.followLive) this.refollowUntil = now + BRIEF_PAUSE_MS;
+		this.followLive = false;
+	};
+
+	private readonly onPlay = (): void => {
+		if (Date.now() < this.refollowUntil) this.followLive = true;
+		this.refollowUntil = 0;
 	};
 
 	// ── helpers ─────────────────────────────────────────────────────────────
@@ -628,6 +768,7 @@ export class KickEngine {
 	private controlLatency(): void {
 		const now = Date.now();
 		const latency = this.latency();
+		this.relaxStallCap(now);
 		this.updateLiveTarget(latency, now);
 		const error = latency === null ? Infinity : latency - this.liveTarget;
 		if (now - this.lastDebugAt > 5000) {
@@ -690,6 +831,7 @@ export class KickEngine {
 	private tick(): void {
 		if (!this.hls) return;
 		const pos = this.positionDate();
+		if (pos !== null) this.resumeDate = pos;
 		const settled = Date.now() - this.loadedAt > STARTUP_GRACE_MS;
 
 		if (pos !== null && settled && this.mode === "live" && this.recordingUrl) {

@@ -1,5 +1,15 @@
 import { GM_xmlhttpRequest } from "$";
 
+/** The server answered, but not with a 2xx status. */
+export class HttpError extends Error {
+	constructor(
+		readonly status: number,
+		url: string,
+	) {
+		super(`${status} ${url}`);
+	}
+}
+
 /** Cross-origin GET that ignores CORS. The host must be listed in `connect` in vite.config.ts. */
 export function gmGetText(
 	url: string,
@@ -13,7 +23,7 @@ export function gmGetText(
 			timeout: 15_000,
 			onload: (res) => {
 				if (res.status >= 200 && res.status < 300) resolve(res.responseText);
-				else reject(new Error(`${res.status} ${url}`));
+				else reject(new HttpError(res.status, url));
 			},
 			onerror: () => reject(new Error(`request failed: ${url}`)),
 			ontimeout: () => reject(new Error(`request timed out: ${url}`)),

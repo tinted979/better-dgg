@@ -1,5 +1,6 @@
 import Hls from "hls.js";
 import { log } from "../../lib/log";
+import { HttpError } from "../../lib/request";
 import { getSetting } from "../../lib/settings";
 import { Controls, MUTED_KEY, QUALITY_KEY, VOLUME_KEY } from "./controls";
 import { AUTO, KickEngine } from "./engine";
@@ -49,6 +50,7 @@ export class KickPlayer {
 	}
 
 	private startEngine(channel: KickChannel, liveUrl: string): void {
+		const autoMuted = this.engine?.autoMuted ?? false;
 		this.engine?.destroy();
 		this.livestreamId = channel.livestreamId;
 		const engine = new KickEngine({
@@ -56,17 +58,26 @@ export class KickPlayer {
 			liveUrl,
 			startTime: channel.startTime,
 			quality: getSetting(QUALITY_KEY, AUTO),
-			refreshLiveUrl: async () => {
-				const fresh = await fetchChannel(this.slug);
-				return fresh.isLive ? fresh.playbackUrl : null;
-			},
+			refreshLiveUrl: () => this.fetchLiveUrl(),
 			onChange: () => this.controls.render(),
-			onError: (message) => this.controls.showError(message),
 		});
+		// Still muted from the last stream: keep offering to unmute.
+		engine.autoMuted = autoMuted;
 		this.engine = engine;
 		this.controls.setEngine(engine);
 		engine.start();
 		void this.findRecording();
+	}
+
+	private async fetchLiveUrl(): Promise<string | null> {
+		try {
+			const channel = await fetchChannel(this.slug);
+			return channel.isLive ? channel.playbackUrl : null;
+		} catch (err) {
+			// Kick answered and refused, so asking again won't help.
+			if (err instanceof HttpError && err.status < 500) return null;
+			throw err;
+		}
 	}
 
 	private async findRecording(): Promise<void> {

@@ -102,8 +102,9 @@
 	transition: opacity 0.2s;
 }
 
+/* The unmute prompt stays up until the viewer has had a chance to see it. */
 .bdgg-kp--idle .bdgg-kp__bar,
-.bdgg-kp--idle .bdgg-kp__unmute {
+.bdgg-kp--used.bdgg-kp--idle .bdgg-kp__unmute {
 	opacity: 0;
 	pointer-events: none;
 }

@@ -1,0 +1,161 @@
+// Stand-in for hls.js, driven by hand from tests. Use it with:
+//   vi.mock("hls.js", async () => ({
+//     default: (await import("../../test/fake-hls")).FakeHls,
+//   }));
+import { vi } from "vitest";
+import { parseSegments } from "../features/kick-player/playlist";
+
+type Handler = (event: string, data: unknown) => void;
+
+interface FakeContext {
+	type: string;
+	/** What the "server" answers with. */
+	text: string;
+}
+
+interface FakeCallbacks {
+	onSuccess(
+		response: { url: string; data: string },
+		stats: unknown,
+		context: FakeContext,
+		details: unknown,
+	): void;
+}
+
+class FakeLoader {
+	stats = { loading: { start: 0, first: 0, end: 0 } };
+
+	load(context: FakeContext, _config: unknown, callbacks: FakeCallbacks): void {
+		const now = performance.now();
+		this.stats.loading = { start: now, first: now, end: now };
+		callbacks.onSuccess(
+			{ url: "", data: context.text },
+			this.stats,
+			context,
+			null,
+		);
+	}
+
+	abort(): void {}
+	destroy(): void {}
+}
+
+interface FakeFragment {
+	start: number;
+	duration: number;
+	programDateTime: number | null;
+}
+
+export class FakeHls {
+	static readonly Events = {
+		MANIFEST_PARSED: "manifestParsed",
+		LEVEL_LOADED: "levelLoaded",
+		LEVEL_SWITCHED: "levelSwitched",
+		FRAG_BUFFERED: "fragBuffered",
+		ERROR: "error",
+	};
+	static readonly ErrorTypes = {
+		MEDIA_ERROR: "mediaError",
+		NETWORK_ERROR: "networkError",
+	};
+	static readonly DefaultConfig = { loader: FakeLoader };
+	static readonly isSupported = () => true;
+
+	static instances: FakeHls[] = [];
+	/** The instance created last. */
+	static get last(): FakeHls {
+		const hls = FakeHls.instances.at(-1);
+		if (!hls) throw new Error("no Hls instance yet");
+		return hls;
+	}
+
+	url = "";
+	levels: { height: number; frameRate: number }[] = [];
+	loadLevel = -1;
+	latestLevelDetails: { fragments: FakeFragment[] } | null = null;
+	liveSyncPosition: number | null = null;
+	readonly startLoad = vi.fn();
+	readonly recoverMediaError = vi.fn();
+	readonly destroy = vi.fn();
+	private media: HTMLVideoElement | null = null;
+	private playingLevel = -1;
+	private readonly handlers = new Map<string, Handler[]>();
+
+	constructor(
+		private readonly config: { pLoader: new (config: unknown) => FakeLoader },
+	) {
+		FakeHls.instances.push(this);
+	}
+
+	on(event: string, handler: Handler): void {
+		this.handlers.set(event, [...(this.handlers.get(event) ?? []), handler]);
+	}
+
+	loadSource(url: string): void {
+		this.url = url;
+	}
+
+	attachMedia(media: HTMLVideoElement): void {
+		this.media = media;
+	}
+
+	get currentLevel(): number {
+		return this.playingLevel;
+	}
+	set currentLevel(index: number) {
+		this.loadLevel = index;
+		this.playingLevel = index;
+	}
+	/** Only takes effect with the next fragment, so `currentLevel` stays behind. */
+	set nextLevel(index: number) {
+		this.loadLevel = index;
+	}
+	get autoLevelEnabled(): boolean {
+		return this.loadLevel === -1;
+	}
+
+	get playingDate(): Date | null {
+		const first = this.latestLevelDetails?.fragments[0];
+		if (!this.media || first?.programDateTime == null) return null;
+		const offset = this.media.currentTime - first.start;
+		return new Date(first.programDateTime + offset * 1000);
+	}
+
+	// ── for tests ──
+
+	emit(event: string, data: unknown = {}): void {
+		for (const handler of this.handlers.get(event) ?? []) handler(event, data);
+	}
+
+	parseManifest(heights: number[]): void {
+		this.levels = heights.map((height) => ({ height, frameRate: 60 }));
+		this.emit(FakeHls.Events.MANIFEST_PARSED);
+	}
+
+	/** Downloads a media playlist through the configured loader. Returns what hls.js would parse. */
+	loadPlaylist(text: string): string {
+		let parsed = "";
+		new this.config.pLoader(this.config).load({ type: "level", text }, null, {
+			onSuccess: (response) => {
+				parsed = response.data;
+			},
+		});
+		const fragments = parseSegments(parsed).map((s) => ({
+			start: s.start,
+			duration: s.duration,
+			programDateTime: s.date,
+		}));
+		this.latestLevelDetails = { fragments };
+		this.emit(FakeHls.Events.LEVEL_LOADED, { details: { fragments } });
+		return parsed;
+	}
+
+	fail(type: "mediaError" | "networkError", details: string, code = 0): void {
+		this.emit(FakeHls.Events.ERROR, {
+			fatal: true,
+			type,
+			details,
+			response: { code },
+		});
+	}
+}
