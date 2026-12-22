@@ -3,6 +3,7 @@ import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { defineConfig } from "vite";
 import monkey from "vite-plugin-monkey";
+import { devLoader } from "./scripts/dev-loader.ts";
 
 const require = createRequire(import.meta.url);
 
@@ -17,8 +18,9 @@ const hlsHash = createHash("sha256")
 const RELEASES =
 	"https://github.com/tinted979/better-dgg/releases/latest/download";
 
-export default defineConfig(({ command }) => ({
+export default defineConfig(({ mode }) => ({
 	plugins: [
+		devLoader({ globals: ["Hls"] }),
 		monkey({
 			entry: "src/main.ts",
 			userscript: {
@@ -31,12 +33,22 @@ export default defineConfig(({ command }) => ({
 				// kick.com: channel API. live-video.net: Kick's live playlists, whose top-level
 				// playlist only allows Kick's origin for some channels.
 				connect: ["kick.com", "live-video.net"],
-				// Left out of the dev loader so Tampermonkey doesn't replace it with a release.
-				...(command === "build" && {
+				...(mode === "development" && {
+					// A different name, so that it installs next to the released script.
+					name: "server:Better DGG",
+					// The dev server.
+					connect: ["kick.com", "live-video.net", "127.0.0.1"],
+					// All of them, so that using a new one doesn't need a reinstall.
+					grant: "*",
+				}),
+				// Left out of the dev script so Tampermonkey doesn't replace it with a release.
+				...(mode === "production" && {
 					updateURL: `${RELEASES}/better-dgg.meta.js`,
 					downloadURL: `${RELEASES}/better-dgg.user.js`,
 				}),
 			},
+			// The dev script's name is already different.
+			server: { prefix: false },
 			build: {
 				fileName: "better-dgg.user.js",
 				metaFileName: true,

@@ -6,7 +6,7 @@ Tampermonkey userscript (TypeScript, Vite 8 + vite-plugin-monkey) that adds/chan
 
 - `pnpm check`: typecheck → Biome lint/format check → Vitest. Run before finishing any change.
 - `pnpm build`: writes `dist/better-dgg.user.js` and `dist/better-dgg.meta.js` (gitignored).
-- `pnpm dev`: Vite dev server. Install the loader script from the URL it prints once; then edits reload live on destiny.gg.
+- `pnpm dev`: Vite dev server. Install the dev script (`server:Better DGG`) from the URL it prints once, and turn the released script off while using it, or both will run. Edits then reload destiny.gg by themselves. Reinstall it after changing the metadata header, for example `@match` or `@connect`.
 - `pnpm format`: Biome auto-fix (formatting + import sorting). Biome uses tabs and double quotes.
 - Single test: `pnpm vitest run src/lib/dom.test.ts` or `pnpm vitest run -t "name"`.
 
@@ -24,6 +24,7 @@ Tampermonkey userscript (TypeScript, Vite 8 + vite-plugin-monkey) that adds/chan
 - Import feature CSS as `./style.css?inline` and apply it with `GM_addStyle` inside `init()` (remove it in cleanup). A plain `import "./x.css"` is injected unconditionally on every page and frame.
 - Prefix any classes/ids we add to the page with `bdgg-`.
 - Cross-origin requests need `GM_xmlhttpRequest` plus a `connect` entry in `vite.config.ts`.
+- The site's Content Security Policy only allows scripts from its own list of hosts, plus inline ones (no `eval`). That blocks vite-plugin-monkey's own dev loader, so `scripts/dev-loader.ts` replaces it: it builds the script, fetches it with `GM_xmlhttpRequest` and injects it inline. When adding to `externalGlobals`, add the library's global to `devLoader({ globals })` too.
 
 ## Shipping changes
 
