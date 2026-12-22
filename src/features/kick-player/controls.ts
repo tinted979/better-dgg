@@ -58,11 +58,11 @@ function sortQualities(labels: string[]): string[] {
 export class Controls {
 	readonly root: HTMLDivElement;
 	private engine: KickEngine | null = null;
-	private failed = false;
 
 	private readonly surface = el("div", "bdgg-kp__surface");
 	private readonly spinner = el("div", "bdgg-kp__spinner");
 	private readonly message = el("div", "bdgg-kp__message");
+	private readonly messageText = el("span", "");
 	private readonly unmute = button("bdgg-kp__unmute", "Unmute");
 	private readonly bar = el("div", "bdgg-kp__bar");
 	private readonly seekWrap = el("div", "bdgg-kp__seek");
@@ -140,7 +140,10 @@ export class Controls {
 		this.latencyRow.append(latencyLabel, this.latencyValue);
 
 		this.unmute.textContent = "Click to unmute";
-		this.message.hidden = true;
+		const fallback = button("bdgg-kp__fallback", "Use Kick's player");
+		fallback.textContent = "Use Kick's player";
+		this.listen(fallback, "click", () => this.opts.onFallback());
+		this.message.append(this.messageText, fallback);
 
 		this.root.append(
 			video,
@@ -157,20 +160,6 @@ export class Controls {
 
 	setEngine(engine: KickEngine): void {
 		this.engine = engine;
-		this.failed = false;
-		this.message.hidden = true;
-		this.render();
-	}
-
-	showError(text: string): void {
-		this.failed = true;
-		const fallback = button("bdgg-kp__fallback", "Use Kick's player");
-		fallback.textContent = "Use Kick's player";
-		fallback.addEventListener("click", () => this.opts.onFallback());
-		const label = el("span", "");
-		label.textContent = text;
-		this.message.replaceChildren(label, fallback);
-		this.message.hidden = false;
 		this.render();
 	}
 
@@ -228,8 +217,11 @@ export class Controls {
 		this.latencyValue.textContent =
 			latency === null ? "–" : `${latency.toFixed(1)}s`;
 
+		const error = engine?.error ?? null;
+		this.message.hidden = error === null;
+		if (error !== null) this.messageText.textContent = error;
 		this.spinner.hidden =
-			this.failed ||
+			error !== null ||
 			(engine !== null &&
 				(v.paused || v.readyState >= HTMLMediaElement.HAVE_FUTURE_DATA));
 		this.unmute.hidden = !(engine?.autoMuted && v.muted);
@@ -357,8 +349,11 @@ export class Controls {
 			document,
 			"pointerdown",
 			(ev) => {
+				// The video's own click handler closes the menu; doing it here too would make that
+				// same click pause.
 				if (
 					this.menuView &&
+					ev.target !== this.surface &&
 					!(ev.target instanceof Node && this.settingsWrap.contains(ev.target))
 				)
 					this.closeMenu();
@@ -479,10 +474,19 @@ export class Controls {
 
 	// ── auto-hide ───────────────────────────────────────────────────────────
 
+	/** Shows the controls because the viewer did something, until they stop. */
 	private wake(): void {
+		this.root.classList.add("bdgg-kp--used");
 		this.root.classList.remove("bdgg-kp--idle");
+		this.startHideTimer();
+	}
+
+	private startHideTimer(): void {
 		window.clearTimeout(this.hideTimer);
-		this.hideTimer = window.setTimeout(() => this.updateIdle(true), IDLE_MS);
+		this.hideTimer = window.setTimeout(() => {
+			this.hideTimer = 0;
+			this.updateIdle(true);
+		}, IDLE_MS);
 	}
 
 	private updateIdle(timedOut = false): void {
@@ -490,9 +494,12 @@ export class Controls {
 			this.video.paused ||
 			this.menuView !== null ||
 			this.overBar ||
-			this.failed;
+			!this.message.hidden;
 		if (keepVisible) this.root.classList.remove("bdgg-kp--idle");
 		else if (timedOut) this.root.classList.add("bdgg-kp--idle");
+		// Also hide controls the viewer never touched, or that something else kept up until now.
+		else if (!this.hideTimer && !this.root.classList.contains("bdgg-kp--idle"))
+			this.startHideTimer();
 	}
 
 	// ── settings menu ───────────────────────────────────────────────────────

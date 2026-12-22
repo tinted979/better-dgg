@@ -49,7 +49,9 @@ export function createPlaylistLoader({
 				...callbacks,
 				onSuccess: (response, stats, ctx, details) => {
 					if (typeof response.data === "string") {
-						const origin = performance.timeOrigin;
+						// Not performance.timeOrigin: performance.now() can stop while the computer
+						// sleeps, and doesn't follow corrections to the system clock.
+						const origin = Date.now() - performance.now();
 						response.data = transform(response.data, {
 							sent: origin + stats.loading.start,
 							firstByte: origin + (stats.loading.first || stats.loading.end),

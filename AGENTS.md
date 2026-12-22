@@ -47,4 +47,5 @@ Tampermonkey userscript (TypeScript, Vite 8 + vite-plugin-monkey) that adds/chan
 ## Tests
 
 - Vitest + happy-dom use `vitest.config.ts`, not `vite.config.ts`, so the monkey plugin isn't loaded. There, `"$"` is aliased to the in-memory stub `src/test/gm-stub.ts`. Add stubs there when code under test uses a new GM API, and call `resetGmStub()` in `beforeEach`.
-- Only logic and DOM helpers are testable. Behaviour on the live site must be checked manually in the browser with `pnpm dev`.
+- The Kick player's engine and controls are tested against `src/test/fake-hls.ts` and `src/test/fake-video.ts`, which tests drive by hand. Extend the fakes when the engine starts using more of hls.js.
+- Fakes don't show how real browsers, hls.js or destiny.gg behave. Check that manually in the browser with `pnpm dev`.
