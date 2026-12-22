@@ -10,6 +10,7 @@
 		"isolatedModules": true,
 		"moduleDetection": "force",
 		"noEmit": true,
+		"allowImportingTsExtensions": true,
 
 		"strict": true,
 		"noUnusedLocals": true,
@@ -18,5 +19,5 @@
 		"noUncheckedIndexedAccess": true,
 		"noUncheckedSideEffectImports": true
 	},
-	"include": ["src", "vite.config.ts", "vitest.config.ts"]
+	"include": ["src", "scripts", "vite.config.ts", "vitest.config.ts"]
 }
