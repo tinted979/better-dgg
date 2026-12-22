@@ -26,16 +26,21 @@ Tampermonkey userscript (TypeScript, Vite 8 + vite-plugin-monkey) that adds/chan
 - Cross-origin requests need `GM_xmlhttpRequest` plus a `connect` entry in `vite.config.ts`.
 - The site's Content Security Policy only allows scripts from its own list of hosts, plus inline ones (no `eval`). That blocks vite-plugin-monkey's own dev loader, so `scripts/dev-loader.ts` replaces it: it builds the script, fetches it with `GM_xmlhttpRequest` and injects it inline. When adding to `externalGlobals`, add the library's global to `devLoader({ globals })` too.
 
+## Shipping changes
+
+- `main` only accepts squash-merged PRs that pass the `check` job. Branch from an up-to-date `origin/main`, with one topic per PR.
+- PR titles follow [Conventional Commits](https://www.conventionalcommits.org), for example `fix(kick-player): stop audio pops`; `check` enforces it. The title and body become the commit on `main`, and the type decides the next version, so use `feat` and `fix` only for changes users get.
+- In the PR body, say what changed and why, and what was and wasn't tested.
+- Agents: open a PR when asked to, but only merge it when the user says so.
+
 ## Releases and updates
 
-- `main` only accepts squash-merged PRs that pass the `check` job, so releases go through a PR:
-  1. On a branch: `pnpm version patch|minor|major --no-git-tag-version` (or edit `version` in `package.json` on github.com), commit as `chore: release vX.Y.Z`, open a PR and merge it.
-  2. Once CI has passed on the merge commit, either run **Actions → Release → Run workflow** on `main` (or `gh workflow run release.yml --ref main`), or tag by hand: `git switch main && git pull`, then `git tag vX.Y.Z && git push origin vX.Y.Z`.
-- Tag ruleset ("Release Rules"): the commit a `v*` tag points to must have passed `check`, and release tags can't be moved or deleted. Creating them isn't restricted to admins, because the Run workflow path creates them with the workflow's token (GitHub Actions can't bypass rulesets on a personal repo).
-- `.github/workflows/release.yml` checks the commit is on `main` and the version matches `package.json`, runs `pnpm check`, builds and attaches `better-dgg.user.js` + `better-dgg.meta.js` to a GitHub release. A manual run also checks the version isn't released yet and CI passed, and creates the tag with the release, so nothing is published unless every check passes. Don't publish releases from the Releases page: the workflow would then fail to create the release and no files would be attached.
-- `@version` comes from `package.json`. `@updateURL`/`@downloadURL` point at `releases/latest/download/` and are only set for `vite build`, so the `pnpm dev` loader never gets replaced by a release. Tampermonkey only updates when `@version` increases.
+- To release, use the `release` skill (`.claude/skills/release/SKILL.md`), which has the full steps. In short: a PR named `chore: release vX.Y.Z` bumps `version` in `package.json` and adds that version's notes to `CHANGELOG.md`. Merging it publishes it.
+- The `release` job in `.github/workflows/ci.yml` runs on `main` after `check` passes, when the version in `package.json` has no tag yet. It builds the script and creates the tag and the GitHub release together, with `better-dgg.user.js` and `better-dgg.meta.js` attached. If it fails, re-run it from the Actions page.
+- `check` fails when an unreleased version has no notes in `CHANGELOG.md`. `node scripts/release-notes.ts` prints them.
+- Don't create tags or releases by hand: the job skips a version that already has a tag, so no files would be attached. The tag ruleset ("Release Rules") requires a tagged commit to have passed `check`, and stops release tags from being moved or deleted.
+- `@version` comes from `package.json`. `@updateURL`/`@downloadURL` point at `releases/latest/download/` and are only set for release builds, so the `pnpm dev` script never gets replaced by a release. Tampermonkey only updates when `@version` increases.
 - The menu's "Check for updates" entry opens `GM_info.script.downloadURL` so Tampermonkey shows its update page.
-- `.github/workflows/ci.yml` runs `pnpm check` and `pnpm build` on pushes to `main` and on PRs.
 
 ## Target site
 
