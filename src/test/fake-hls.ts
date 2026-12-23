@@ -2,6 +2,7 @@
 //   vi.mock("hls.js", async () => ({
 //     default: (await import("../../test/fake-hls")).FakeHls,
 //   }));
+import type { LoadPolicy } from "hls.js";
 import { vi } from "vitest";
 import { parseSegments } from "../features/kick-player/playlist";
 
@@ -79,6 +80,7 @@ export class FakeHls {
 		null;
 	liveSyncPosition: number | null = null;
 	readonly startLoad = vi.fn();
+	readonly stopLoad = vi.fn();
 	readonly recoverMediaError = vi.fn(() => this.emptyMedia());
 	readonly destroy = vi.fn(() => {
 		this.emptyMedia();
@@ -89,7 +91,10 @@ export class FakeHls {
 	private readonly handlers = new Map<string, Handler[]>();
 
 	constructor(
-		private readonly config: { pLoader: new (config: unknown) => FakeLoader },
+		private readonly config: {
+			pLoader: new (config: unknown) => FakeLoader;
+			fragLoadPolicy?: LoadPolicy;
+		},
 	) {
 		FakeHls.instances.push(this);
 	}
@@ -177,6 +182,27 @@ export class FakeHls {
 			fatal: true,
 			type,
 			details,
+			response: { code },
+		});
+	}
+
+	/** Whether hls.js would request a segment again after `count` failures, the last with `code`. */
+	retriesSegment(code: number, count = 0): boolean {
+		const retry = count < 6 && code !== 0 && (code < 400 || code > 499);
+		const config = this.config.fragLoadPolicy?.default.errorRetry;
+		const response = { url: "", code };
+		return (
+			config?.shouldRetry?.(config, count, false, response, retry) ?? retry
+		);
+	}
+
+	/** A segment of a live stream failed too often in every quality: hls.js goes on with the next. */
+	skipSegment(code = 0): void {
+		this.emit(FakeHls.Events.ERROR, {
+			fatal: false,
+			type: FakeHls.ErrorTypes.NETWORK_ERROR,
+			details: "fragLoadError",
+			frag: { gap: true },
 			response: { code },
 		});
 	}
