@@ -175,6 +175,16 @@ export function isMediaPlaylist(text: string): boolean {
 	return !text.includes("#EXT-X-STREAM-INF");
 }
 
+/** Whether a media playlist is complete, so that nothing will be added to it. */
+export function isEnded(text: string): boolean {
+	return /^#EXT-X-ENDLIST/m.test(text);
+}
+
+/** URL of the first media playlist that a multivariant playlist lists. */
+export function firstVariant(text: string): string | null {
+	return text.match(/^[^#\s].*$/m)?.[0].trim() ?? null;
+}
+
 /** Short quality name used in the UI and settings, e.g. "1080p60" or "480p". */
 export function qualityLabel(height: number, frameRate: number): string {
 	const fps = Math.round(frameRate);

@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { FakeHls } from "../../test/fake-hls";
 import { createFakeVideo, FakeResizeObserver } from "../../test/fake-video";
+import { resetGmStub, setXhrHandler } from "../../test/gm-stub";
 import { type EngineOptions, KickEngine } from "./engine";
 
 vi.mock("hls.js", async () => ({
@@ -118,6 +119,7 @@ function connectionLost(): void {
 beforeEach(() => {
 	vi.useFakeTimers({ now: NOW });
 	vi.stubGlobal("ResizeObserver", FakeResizeObserver);
+	resetGmStub();
 	FakeHls.instances = [];
 	({ video, state } = createFakeVideo());
 });
@@ -287,6 +289,79 @@ describe("network errors", () => {
 		expect(FakeHls.instances).toHaveLength(2);
 		expect(engine.error).toBeNull();
 	});
+
+	it.each([false, true])(
+		"plays again after that as long as the stream is live (paused: %s)",
+		async (paused) => {
+			create({ refreshLiveUrl: async () => null });
+			playLive();
+			await run(2000);
+			if (paused) video.pause();
+			await run(250);
+			FakeHls.last.fail("networkError", "levelLoadError");
+			await run(1000);
+			expect(engine.error).toBe("Playback failed");
+
+			await vi.advanceTimersByTimeAsync(20_000);
+			engine.setLive(true);
+			expect(FakeHls.instances).toHaveLength(2);
+			expect(engine.error).toBeNull();
+			// At live, or for a viewer who had paused where they were.
+			expect(startsBehind(playLive())).toBeCloseTo(paused ? 23 : 2, 0);
+			expect(video.paused).toBe(paused);
+			engine.setLive(true);
+			expect(FakeHls.instances).toHaveLength(2);
+		},
+	);
+
+	it("doesn't start the recording for a viewer who had paused before that", async () => {
+		create({ refreshLiveUrl: async () => null });
+		playLive();
+		await run(2000);
+		video.pause();
+		await run(250);
+		FakeHls.last.fail("networkError", "levelLoadError");
+		await run(1000);
+		expect(engine.error).toBe("Playback failed");
+		engine.setRecording(RECORDING);
+		engine.setLive(false);
+		expect(engine.mode).toBe("dvr");
+		expect(video.paused).toBe(true);
+	});
+
+	it("plays live after that when there turned out to be no recording", async () => {
+		create();
+		engine.setRecording(RECORDING);
+		engine.setLive(false);
+		await run(1500);
+		video.pause();
+		FakeHls.last.fail("networkError", "manifestLoadError", 404);
+		expect(engine.error).toBe("Playback failed");
+		engine.setLive(true);
+		expect(engine.mode).toBe("live");
+		expect(FakeHls.instances).toHaveLength(3);
+		expect(video.paused).toBe(true);
+	});
+
+	it.each(["pause", "play"] as const)(
+		"remembers a %s right before that",
+		async (action) => {
+			create({ refreshLiveUrl: async () => null });
+			playLive();
+			await run(2000);
+			if (action === "play") {
+				video.pause();
+				await run(2000);
+			}
+			FakeHls.last.fail("networkError", "levelLoadError");
+			if (action === "play") engine.play();
+			else video.pause();
+			await vi.advanceTimersByTimeAsync(0);
+			expect(engine.error).toBe("Playback failed");
+			engine.setLive(true);
+			expect(video.paused).toBe(action === "pause");
+		},
+	);
 });
 
 describe("segments of the recording that fail", () => {
@@ -414,6 +489,26 @@ describe("media errors", () => {
 		expect(engine.error).toBe("Playback failed");
 	});
 
+	it("plays on from there when the viewer presses Play after that", () => {
+		create();
+		playLive();
+		engine.setRecording(RECORDING);
+		engine.seekToDate(Date.now() - 600_000);
+		playRecording();
+		const fail = () => FakeHls.last.fail("mediaError", "bufferAppendError");
+		for (let i = 0; i < 3; i++) fail();
+		expect(engine.error).toBe("Playback failed");
+
+		engine.play();
+		expect(engine.error).toBeNull();
+		expect(engine.mode).toBe("dvr");
+		expect(startsBehind(playRecording())).toBeCloseTo(600, 0);
+		expect(video.paused).toBe(false);
+		// Starts counting afresh.
+		fail();
+		expect(engine.error).toBeNull();
+	});
+
 	it("keeps playing after recovering, unless the viewer had paused", () => {
 		create();
 		playLive();
@@ -451,6 +546,364 @@ describe("media errors", () => {
 		await run(250);
 		FakeHls.last.resetMedia();
 		expect(FakeHls.instances).toHaveLength(1);
+	});
+
+	it.each([
+		["auto", 1],
+		["1080p60", 0],
+	])(
+		"keeps the quality (%s) when hls.js recovers by itself, unless that keeps happening",
+		async (quality, level) => {
+			create({ quality });
+			playLive();
+			const hls = FakeHls.last;
+			expect(hls.loadLevel).toBe(level);
+			hls.resetMedia();
+			expect(hls.loadLevel).toBe(level);
+			await run(10_000);
+			hls.resetMedia();
+			expect(hls.loadLevel).toBe(-1);
+			await run(61_000);
+			hls.resetMedia();
+			expect(hls.loadLevel).toBe(level);
+			// One chosen in the meantime gets its own chance.
+			engine.setQuality("480p60");
+			hls.resetMedia();
+			expect(hls.loadLevel).toBe(2);
+		},
+	);
+
+	it("goes on catching up when hls.js recovers by itself", async () => {
+		create();
+		playLive();
+		await run(16_000);
+		state.currentTime -= 2;
+		await run(250);
+		expect(video.playbackRate).toBeGreaterThan(1);
+		const time = state.currentTime;
+		const end = state.bufferedEnd;
+		FakeHls.last.resetMedia();
+		expect(video.playbackRate).toBe(1);
+		Object.assign(state, {
+			readyState: 4,
+			currentTime: time,
+			bufferedEnd: end,
+		});
+		await run(6000);
+		expect(video.playbackRate).toBeGreaterThan(1);
+	});
+});
+
+describe("a live feed that ends before the stream does", () => {
+	const NEW_FEED = "https://live.example/new.m3u8";
+	/** What the new feed's first quality answers with. Null: the feed isn't there. */
+	let feed: string | null;
+	let refreshLiveUrl: ReturnType<typeof vi.fn<() => Promise<string | null>>>;
+
+	const ended = (playlist = livePlaylist()) => `${playlist}\n#EXT-X-ENDLIST`;
+
+	/** Plays the feed to its end. Browsers pause there. */
+	function reachEnd(): void {
+		state.ended = true;
+		video.pause();
+	}
+
+	/** Long enough for the next look for a new feed. */
+	const nextCheck = () => vi.advanceTimersByTimeAsync(10_500);
+
+	beforeEach(async () => {
+		feed = null;
+		setXhrHandler((url) => {
+			if (feed !== null && url === NEW_FEED)
+				return {
+					status: 200,
+					body: "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1\n720/index.m3u8\n#EXT-X-STREAM-INF:BANDWIDTH=2\n480/index.m3u8\n",
+				};
+			if (feed !== null && url === "https://live.example/720/index.m3u8")
+				return { status: 200, body: feed };
+			return { status: 404, body: "" };
+		});
+		refreshLiveUrl = vi.fn(async () => NEW_FEED);
+		create({ refreshLiveUrl });
+		playLive();
+		await run(2000);
+		FakeHls.last.loadPlaylist(ended());
+	});
+
+	it("goes on in the next one once that's there", async () => {
+		await run(2000);
+		reachEnd();
+		refreshLiveUrl.mockResolvedValueOnce(null);
+		refreshLiveUrl.mockRejectedValueOnce(new Error("request failed"));
+		await nextCheck();
+		await nextCheck();
+		await nextCheck();
+		feed = ended();
+		await nextCheck();
+		feed = "#EXTM3U\n#EXT-X-PREFETCH:https://cdn.example/first.ts";
+		await nextCheck();
+		// The last frame is still on screen.
+		expect(refreshLiveUrl).toHaveBeenCalledTimes(5);
+		expect(FakeHls.instances).toHaveLength(1);
+		expect(engine.error).toBeNull();
+
+		feed = livePlaylist();
+		await nextCheck();
+		expect(FakeHls.last.url).toBe(NEW_FEED);
+		expect(startsBehind(playLive())).toBeCloseTo(2, 0);
+		expect(video.paused).toBe(false);
+		await vi.advanceTimersByTimeAsync(60_000);
+		expect(FakeHls.instances).toHaveLength(2);
+	});
+
+	it.each(["goLive", "play"] as const)(
+		"looks for it at once on %s, without starting over",
+		async (action) => {
+			reachEnd();
+			await vi.advanceTimersByTimeAsync(1000);
+			const plays = vi.mocked(video.play).mock.calls.length;
+			const time = state.currentTime;
+			// As when the key is held down.
+			engine[action]();
+			engine[action]();
+			await vi.advanceTimersByTimeAsync(0);
+			expect(refreshLiveUrl).toHaveBeenCalledTimes(1);
+			expect(video.play).toHaveBeenCalledTimes(plays);
+			expect(state.currentTime).toBe(time);
+
+			feed = livePlaylist();
+			engine[action]();
+			await vi.advanceTimersByTimeAsync(0);
+			expect(FakeHls.last.url).toBe(NEW_FEED);
+			expect(video.paused).toBe(false);
+		},
+	);
+
+	it("plays from the start again only if another quality's playlist hasn't ended yet", async () => {
+		reachEnd();
+		FakeHls.last.loadPlaylist(livePlaylist());
+		await vi.advanceTimersByTimeAsync(20_000);
+		const plays = vi.mocked(video.play).mock.calls.length;
+		engine.play();
+		engine.goLive();
+		expect(video.play).toHaveBeenCalledTimes(plays + 1);
+		expect(refreshLiveUrl).not.toHaveBeenCalled();
+	});
+
+	it("looks for it even if the video never gets to the end", async () => {
+		feed = livePlaylist();
+		await nextCheck();
+		expect(FakeHls.instances).toHaveLength(2);
+	});
+
+	it("starts the next one at live however long the old one delivered nothing", async () => {
+		FakeHls.last.loadPlaylist(livePlaylist());
+		await vi.advanceTimersByTimeAsync(20_000);
+		FakeHls.last.loadPlaylist(ended());
+		reachEnd();
+		feed = livePlaylist();
+		await nextCheck();
+		expect(startsBehind(playLive())).toBeCloseTo(2, 0);
+	});
+
+	it("doesn't take a viewer who paused before it had ended there", async () => {
+		engine.setRecording(RECORDING);
+		FakeHls.last.loadPlaylist(livePlaylist());
+		video.pause();
+		FakeHls.last.loadPlaylist(ended());
+		state.ended = true;
+		feed = livePlaylist();
+		await nextCheck();
+		expect(FakeHls.instances).toHaveLength(1);
+		engine.setLive(false);
+		playRecording(4, 2);
+		engine.setLive(true);
+		expect(video.paused).toBe(true);
+	});
+
+	it("does take them there when they press Play", async () => {
+		video.pause();
+		state.ended = true;
+		await vi.advanceTimersByTimeAsync(1000);
+		feed = livePlaylist();
+		engine.play();
+		await vi.advanceTimersByTimeAsync(0);
+		expect(FakeHls.instances).toHaveLength(2);
+		expect(video.paused).toBe(false);
+	});
+
+	it("plays the next one after a network error at the end", async () => {
+		reachEnd();
+		await vi.advanceTimersByTimeAsync(1000);
+		FakeHls.last.fail("networkError", "fragLoadError", 404);
+		await vi.advanceTimersByTimeAsync(0);
+		expect(FakeHls.instances).toHaveLength(2);
+		expect(video.paused).toBe(false);
+	});
+
+	it("doesn't flood Kick with requests after the computer slept through the end", async () => {
+		engine.setRecording(RECORDING);
+		await run(5000);
+		vi.setSystemTime(Date.now() + 60_000);
+		FakeHls.last.loadPlaylist(ended());
+		// Out of buffer, so playback stands still.
+		await vi.advanceTimersByTimeAsync(60_000);
+		expect(engine.mode).toBe("live");
+		expect(refreshLiveUrl.mock.calls.length).toBeGreaterThan(3);
+		expect(refreshLiveUrl.mock.calls.length).toBeLessThan(8);
+	});
+
+	it("keeps looking when the next one ends right away", async () => {
+		engine.setRecording(RECORDING);
+		reachEnd();
+		feed = livePlaylist();
+		await nextCheck();
+		feed = null;
+		playLive(1, ended(`#EXTM3U\n${segment(Date.now() - 4000, 4)}`));
+		state.currentTime = 4;
+		reachEnd();
+		await vi.advanceTimersByTimeAsync(20_000);
+		expect(engine.mode).toBe("live");
+		feed = livePlaylist();
+		await nextCheck();
+		expect(FakeHls.instances).toHaveLength(3);
+		expect(video.paused).toBe(false);
+	});
+
+	it("plays what's left for a viewer who was behind when they go live", async () => {
+		engine.seekBy(-15);
+		video.pause();
+		const time = state.currentTime;
+		engine.goLive();
+		expect(state.currentTime).toBe(time);
+		expect(video.paused).toBe(false);
+		feed = livePlaylist();
+		await nextCheck();
+		expect(FakeHls.instances).toHaveLength(2);
+	});
+
+	it("doesn't take a viewer who goes back away from there", async () => {
+		reachEnd();
+		await vi.advanceTimersByTimeAsync(1000);
+		let answer = (_url: string) => {};
+		refreshLiveUrl.mockReturnValueOnce(
+			new Promise((resolve) => (answer = resolve)),
+		);
+		engine.goLive();
+		state.ended = false;
+		engine.seekBy(-15);
+		engine.play();
+		feed = livePlaylist();
+		answer(NEW_FEED);
+		await vi.advanceTimersByTimeAsync(30_000);
+		expect(FakeHls.instances).toHaveLength(1);
+
+		reachEnd();
+		await nextCheck();
+		expect(FakeHls.instances).toHaveLength(2);
+	});
+
+	it("doesn't load it twice, or after the player is gone", async () => {
+		reachEnd();
+		await vi.advanceTimersByTimeAsync(1000);
+		let answer = (_url: string) => {};
+		refreshLiveUrl.mockReturnValueOnce(
+			new Promise((resolve) => (answer = resolve)),
+		);
+		feed = livePlaylist();
+		engine.goLive();
+		FakeHls.last.fail("networkError", "fragLoadError");
+		await vi.advanceTimersByTimeAsync(0);
+		expect(FakeHls.instances).toHaveLength(2);
+		playLive(2, ended());
+		answer(NEW_FEED);
+		await vi.advanceTimersByTimeAsync(0);
+		expect(FakeHls.instances).toHaveLength(2);
+
+		engine.goLive();
+		engine.destroy();
+		await vi.advanceTimersByTimeAsync(60_000);
+		expect(FakeHls.instances).toHaveLength(2);
+		expect(refreshLiveUrl).toHaveBeenCalledTimes(3);
+	});
+
+	it("stops looking when the stream is over, until it's back", async () => {
+		reachEnd();
+		await nextCheck();
+		engine.setLive(false);
+		feed = livePlaylist();
+		await vi.advanceTimersByTimeAsync(60_000);
+		expect(refreshLiveUrl).toHaveBeenCalledTimes(1);
+		expect(FakeHls.instances).toHaveLength(1);
+
+		engine.setLive(true);
+		await vi.advanceTimersByTimeAsync(250);
+		expect(FakeHls.instances).toHaveLength(2);
+		expect(video.paused).toBe(false);
+	});
+
+	it("goes back to live from the recording if the stream wasn't over", async () => {
+		engine.setRecording(RECORDING);
+		reachEnd();
+		engine.setLive(false);
+		playRecording(4, 2);
+		expect(video.paused).toBe(true);
+		engine.setLive(true);
+		expect(engine.mode).toBe("live");
+		expect(video.paused).toBe(false);
+	});
+
+	it("shows its end, not its start, when it's loaded again", () => {
+		engine.destroy();
+		create();
+		const playlist = ended().replace(/^#EXT-X-DATERANGE.*$/m, "");
+		expect(startsBehind(playLive(2, playlist))).toBeCloseTo(2, 0);
+	});
+});
+
+describe("a viewer who pauses right away", () => {
+	it("isn't overruled when the recording had just replaced the live feed", async () => {
+		create({ refreshLiveUrl: async () => null });
+		engine.setRecording(RECORDING);
+		playLive();
+		await run(2000);
+		FakeHls.last.fail("networkError", "levelLoadError");
+		await vi.advanceTimersByTimeAsync(500);
+		playRecording(32, 30);
+		expect(engine.mode).toBe("dvr");
+		video.pause();
+		await vi.advanceTimersByTimeAsync(30_000);
+		engine.setLive(true);
+		expect(video.paused).toBe(true);
+	});
+
+	it.each([500, 1500])(
+		"isn't overruled after %i ms, before anything has loaded",
+		async (ms) => {
+			create();
+			engine.setRecording(RECORDING);
+			await vi.advanceTimersByTimeAsync(ms);
+			video.pause();
+			playLive();
+			engine.setLive(false);
+			playRecording(32, 30);
+			engine.setLive(true);
+			expect(video.paused).toBe(true);
+		},
+	);
+
+	it("isn't overruled when the live feed ends", async () => {
+		create();
+		await vi.advanceTimersByTimeAsync(500);
+		video.pause();
+		playLive(2, `${livePlaylist()}\n#EXT-X-ENDLIST`);
+		setXhrHandler((url) => ({
+			status: 200,
+			body: url.endsWith("new.m3u8") ? "720.m3u8" : livePlaylist(),
+		}));
+		await vi.advanceTimersByTimeAsync(10_500);
+		expect(FakeHls.instances).toHaveLength(2);
+		expect(video.paused).toBe(true);
 	});
 });
 

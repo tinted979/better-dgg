@@ -10,7 +10,8 @@ vi.mock("hls.js", async () => ({
 
 let player: KickPlayer;
 
-const message = () => player.root.querySelector(".bdgg-kp__message");
+const message = () =>
+	player.root.querySelector<HTMLElement>(".bdgg-kp__message");
 
 function serveChannel(id: number): void {
 	setXhrHandler((url) =>
@@ -55,11 +56,17 @@ it("keeps trying while Kick can't be reached", async () => {
 	expect(FakeHls.instances).toHaveLength(2);
 });
 
-it("stops when Kick refuses", async () => {
+it("stops when Kick refuses, until it says that the stream is live", async () => {
 	setXhrHandler(() => ({ status: 403, body: {} }));
 	FakeHls.last.fail("networkError", "levelLoadError");
-	await vi.advanceTimersByTimeAsync(1000);
+	await vi.advanceTimersByTimeAsync(60_000);
 	expect(message()?.textContent).toContain("Playback failed");
+	expect(FakeHls.instances).toHaveLength(1);
+
+	serveChannel(1);
+	await vi.advanceTimersByTimeAsync(60_000);
+	expect(FakeHls.instances).toHaveLength(2);
+	expect(message()?.hidden).toBe(true);
 });
 
 it("still offers to unmute after a new stream starts", async () => {
