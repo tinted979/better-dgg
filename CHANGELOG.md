@@ -2,6 +2,14 @@
 
 What changed for people using the script, newest first. Versions follow [Semantic Versioning](https://semver.org), and the format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.1.5] - 2026-12-23
+
+### Fixed
+
+- Kick player: after "Playback failed", the player starts again by itself as long as the stream is live. Pressing Play restarts it too.
+- Kick player: when the live video cuts out but the stream goes on, for example after the streamer reconnects, you're taken back to live instead of being stuck on the last picture.
+- Kick player: a video error no longer changes the quality you chose.
+
 ## [0.1.4] - 2026-12-23
 
 ### Fixed
