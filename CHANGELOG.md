@@ -2,6 +2,14 @@
 
 What changed for people using the script, newest first. Versions follow [Semantic Versioning](https://semver.org), and the format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.1.7] - 2026-12-23
+
+### Fixed
+
+- Kick player: if you open the page before the stream starts, or Kick can't be reached for a moment, you're no longer stuck with Kick's own player until you reload. This player takes over by itself, usually within a minute, unless you chose Kick's player or have it in fullscreen.
+- Kick player: rewinding far back no longer stays unavailable for hours when you open the page just as a stream starts.
+- Kick player: after the streamer restarts, rewinding no longer shows the previous stream.
+
 ## [0.1.6] - 2026-12-23
 
 ### Changed
