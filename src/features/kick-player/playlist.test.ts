@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vitest";
 import {
 	expandPrefetch,
+	firstVariant,
+	isEnded,
 	parseSegments,
 	pickLevelForHeight,
 	pickQuality,
@@ -207,5 +209,22 @@ describe("qualities", () => {
 		expect(pickQuality(labels, "900p")).toBe(3);
 		expect(pickQuality(labels, "144p")).toBe(0);
 		expect(pickQuality([], "720p")).toBe(-1);
+	});
+});
+
+describe("checking a feed", () => {
+	it("finds the first media playlist it lists", () => {
+		const variant = (url: string) => `#EXT-X-STREAM-INF:BANDWIDTH=1\r\n${url}`;
+		expect(
+			firstVariant(
+				`#EXTM3U\r\n\r\n${variant("720/a.m3u8")}\r\n${variant("480/b.m3u8")}`,
+			),
+		).toBe("720/a.m3u8");
+		expect(firstVariant("#EXTM3U\n")).toBeNull();
+	});
+
+	it("tells whether it has ended", () => {
+		expect(isEnded("#EXTM3U\r\n#EXT-X-ENDLIST\r\n")).toBe(true);
+		expect(isEnded("#EXTM3U\n#EXTINF:4,\na.ts")).toBe(false);
 	});
 });

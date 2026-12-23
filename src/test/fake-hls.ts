@@ -207,13 +207,16 @@ export class FakeHls {
 		});
 	}
 
-	/** A decode error, which hls.js recovers from by itself before telling anyone. */
+	/** A decode error, which hls.js recovers from by itself. It then picks the quality by itself, too. */
 	resetMedia(): void {
+		const paused = this.media?.paused;
 		this.emptyMedia();
+		this.loadLevel = this.playingLevel = -1;
 		this.emit(FakeHls.Events.ERROR, {
 			fatal: false,
 			type: FakeHls.ErrorTypes.MEDIA_ERROR,
 			details: FakeHls.ErrorDetails.MEDIA_SOURCE_REQUIRES_RESET,
 		});
+		if (!paused) void this.media?.play();
 	}
 }

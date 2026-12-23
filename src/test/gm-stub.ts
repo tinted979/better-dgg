@@ -60,7 +60,7 @@ interface XhrDetails {
 type XhrHandler = (url: string) => { status: number; body: unknown } | null;
 let xhrHandler: XhrHandler = () => null;
 
-/** Answers GM_xmlhttpRequest calls; return null to simulate a network error. */
+/** Answers GM_xmlhttpRequest calls, with text or JSON; return null to simulate a network error. */
 export function setXhrHandler(handler: XhrHandler): void {
 	xhrHandler = handler;
 }
@@ -72,7 +72,8 @@ export function GM_xmlhttpRequest(details: XhrDetails): void {
 		else
 			details.onload?.({
 				status: res.status,
-				responseText: JSON.stringify(res.body),
+				responseText:
+					typeof res.body === "string" ? res.body : JSON.stringify(res.body),
 			});
 	});
 }

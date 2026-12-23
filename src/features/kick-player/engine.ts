@@ -6,6 +6,8 @@ import { ServerClock } from "./clock";
 import { createPlaylistLoader, type RequestTiming } from "./loader";
 import { MaxWindow } from "./max-window";
 import {
+	firstVariant,
+	isEnded,
 	isMediaPlaylist,
 	nearEnd,
 	parseSegments,
@@ -135,6 +137,11 @@ const RECORDING_LOAD_POLICY: LoadPolicy = {
  * a row mean that the connection is gone.
  */
 const SKIPS_BEFORE_RETRY = 2;
+/**
+ * When the live feed ended but the stream didn't: how often to look for the feed it goes on in. Not
+ * at once, because the playlists of the other qualities can take a moment to end as well.
+ */
+const FEED_CHECK_MS = 10_000;
 /** Tell the viewer once this many retries in a row have failed. */
 const RETRIES_BEFORE_NOTICE = 3;
 /** Give up when decoding fails more often than this within the window. */
@@ -159,6 +166,14 @@ export interface Timeline {
 	end: number;
 	/** Server-clock ms playing or being loaded, if known. */
 	position: number | null;
+}
+
+/** Whether the live feed at `url` has something to play and hasn't ended. Rejects when it isn't there. */
+async function isOnAir(url: string): Promise<boolean> {
+	const variant = firstVariant(await gmGetText(url));
+	if (!variant) return false;
+	const playlist = await gmGetText(new URL(variant, url).href);
+	return !isEnded(playlist) && parseSegments(playlist).length > 0;
 }
 
 export class KickEngine {
@@ -209,7 +224,10 @@ export class KickEngine {
 	private skipped = 0;
 	/** Server-clock ms last playing or asked for: stands in for the position until a frame is shown. */
 	private resumeDate: number | null = null;
-	/** As of the last tick: re-attaching the video pauses it without an event. */
+	/**
+	 * `pausedByViewer` as of the last tick, pause or play. Re-attaching or removing the source pauses
+	 * the video without an event.
+	 */
 	private wasPaused = false;
 	private loadedAt = 0;
 	private seekedAt = 0;
@@ -226,8 +244,12 @@ export class KickEngine {
 	private session = 0;
 	private networkRetries = 0;
 	private retryTimer = 0;
+	/** When (ms) to look for the next live feed (see `awaitingFeed`): 0 if not planned, Infinity meanwhile. */
+	private feedCheckAt = 0;
 	/** Times (ms) of recent media error recoveries. */
 	private mediaRecoveries: number[] = [];
+	/** When hls.js last recovered from one by itself. */
+	private lastResetAt = 0;
 	private readonly resizeObserver: ResizeObserver;
 	private resizeTimer = 0;
 	private readonly timer: number;
@@ -285,20 +307,22 @@ export class KickEngine {
 		this.opts.onChange();
 	}
 
+	/** Call regularly while the stream is live: that also restarts playback after it failed. */
 	setLive(isLive: boolean): void {
-		if (isLive === this.isLive && !(isLive && this.wantsLive)) return;
+		if (isLive === this.isLive && !(isLive && (this.wantsLive || !this.hls)))
+			return;
 		const date = this.wantedDate();
 		this.isLive = isLive;
-		if (!isLive && this.mode === "live" && this.recordingUrl) {
-			this.replaceLive(date);
-		} else if (isLive && this.mode === "dvr") {
-			// The stream hadn't ended after all. Playing up to the supposed end isn't pausing.
-			const paused =
-				this.hls !== null && this.video.paused && !this.video.ended;
-			if (this.wantsLive) this.load("live", null, paused);
-			// hls.js doesn't refresh a recording that was complete.
-			else if (this.hls?.latestLevelDetails?.live === false)
-				this.load("dvr", date, paused);
+		if (!isLive) {
+			if (this.mode === "live" && this.recordingUrl) this.replaceLive(date);
+		} else if (this.wantsLive) {
+			// Only set while the viewer hasn't paused.
+			this.load("live", null, false);
+		} else if (!this.hls) {
+			this.restart(this.pausedByViewer);
+		} else if (this.mode === "dvr" && this.playlistEnded) {
+			// The stream hadn't ended after all, but hls.js doesn't refresh a recording that was complete.
+			this.load("dvr", date, this.pausedByViewer);
 		}
 		this.opts.onChange();
 	}
@@ -353,7 +377,7 @@ export class KickEngine {
 	}
 
 	/** Without a playlist yet, or after giving up: (re)starts at `date`. */
-	private seekWhileLoading(date: number): void {
+	private seekWhileLoading(date: number, paused?: boolean): void {
 		const mode =
 			!this.recordingUrl ||
 			(this.isLive && this.liveHas(date) && !this.surelyRecorded(date))
@@ -361,7 +385,7 @@ export class KickEngine {
 				: "dvr";
 		if (this.hls && this.awaitingStart && this.mode === mode)
 			this.pendingStart = date;
-		else this.load(mode, date);
+		else this.load(mode, date, paused);
 	}
 
 	private seekInLive(segments: Segment[], date: number): void {
@@ -407,15 +431,22 @@ export class KickEngine {
 
 	goLive(): void {
 		if (!this.isLive) return;
+		this.wasPaused = false;
 		if (this.mode === "live" && this.hls) {
 			this.followLive = true;
 			this.resumeDate = this.edgeDate();
 			this.pendingStart = null;
 			this.bufferedSeek = null;
-			const target = this.lowLatency
-				? timeForDate(this.segments(), this.liveTargetDate())
-				: this.hls.liveSyncPosition;
-			if (target != null) this.video.currentTime = target;
+			if (this.playlistEnded) {
+				void this.findFeed();
+				// Playing a video that has ended would start it over.
+				if (this.video.ended) return;
+			} else {
+				const target = this.lowLatency
+					? timeForDate(this.segments(), this.liveTargetDate())
+					: this.hls.liveSyncPosition;
+				if (target != null) this.video.currentTime = target;
+			}
 		} else {
 			this.load("live", null);
 		}
@@ -425,6 +456,15 @@ export class KickEngine {
 	// ── playback ────────────────────────────────────────────────────────────
 
 	play(): void {
+		if (!this.hls) {
+			this.restart();
+			return;
+		}
+		const atEnd = this.playlistEnded && this.video.ended;
+		if (this.isLive && this.mode === "live" && atEnd) {
+			this.goLive();
+			return;
+		}
 		this.video.play().catch((err: unknown) => {
 			if (
 				err instanceof DOMException &&
@@ -469,6 +509,7 @@ export class KickEngine {
 		this.qualityPref = pref;
 		this.liveAutoCap = null;
 		this.capHold = STALL_CAP_HOLD_MS;
+		this.lastResetAt = 0;
 		this.applyQuality();
 		this.opts.onChange();
 	}
@@ -478,7 +519,7 @@ export class KickEngine {
 	private load(
 		mode: Mode,
 		startDate: number | null,
-		paused = this.hls !== null && this.video.paused,
+		paused = this.hls ? this.video.paused : this.wasPaused,
 	): void {
 		const url = mode === "live" ? this.liveUrl : this.recordingUrl;
 		if (!url || this.destroyed) return;
@@ -500,6 +541,7 @@ export class KickEngine {
 		// While retrying, the notice stays up until something plays.
 		if (this.networkRetries === 0) this.error = null;
 		this.loadedAt = Date.now();
+		this.feedCheckAt = 0;
 		this.stalls = [];
 		// A new session can be served from elsewhere: measure its delivery afresh.
 		this.deliveryDelay.clear();
@@ -549,9 +591,18 @@ export class KickEngine {
 
 	/** Plays the recording because there's no live feed, for as long as that lasts. */
 	private replaceLive(date: number | null): void {
-		const following = this.followLive;
+		// Pausing before the first live playlist has arrived doesn't end following.
+		const following = this.followLive && !this.pausedByViewer;
 		this.load("dvr", date);
 		this.wantsLive = following;
+	}
+
+	/** After giving up: tries again where playback was. */
+	private restart(paused = false): void {
+		const date = this.resumeDate;
+		if (this.followLive || date === null)
+			this.load(this.recordingUrl ? this.mode : "live", null, paused);
+		else this.seekWhileLoading(date, paused);
 	}
 
 	private destroyHls(): void {
@@ -571,6 +622,7 @@ export class KickEngine {
 		if (!isMediaPlaylist(text)) return text;
 
 		const live = this.mode === "live";
+		const complete = live ? isEnded(text) : !this.isLive;
 		// Low latency needs the server clock to place the start position.
 		if (live && serverTimeOf(text) !== null && this.clock.synced)
 			this.lowLatency = true;
@@ -582,14 +634,14 @@ export class KickEngine {
 			if (live) this.awaitingStart = false;
 			startDate = this.pendingStart;
 			if (live) startDate = this.liveStartDate(text, startDate);
-			// Without a start, hls.js would play a complete recording from the beginning.
-			else if (!this.isLive) startDate ??= Infinity;
+			// Without a start, hls.js would play a complete playlist from the beginning.
+			if (complete) startDate ??= Infinity;
 		}
 		return rewritePlaylist(text, {
 			stripEndlist: !live && this.isLive,
 			expandPrefetch: live && this.lowLatency,
 			startDate,
-			clampEnd: !live,
+			clampEnd: !live || complete,
 		});
 	}
 
@@ -654,9 +706,8 @@ export class KickEngine {
 			// As hls.js does after a fatal error. Otherwise it would skip one segment after another.
 			hls.stopLoad();
 		} else if (!data.fatal) {
-			// hls.js has just re-attached the video, which dropped what was buffered.
 			if (data.details === Hls.ErrorDetails.MEDIA_SOURCE_REQUIRES_RESET)
-				this.leaveLiveIfExpiring(this.resumeDate, this.wasPaused);
+				this.onMediaReset();
 			return;
 		}
 		log.warn(`kick player: ${this.mode} ${data.type} ${data.details}`);
@@ -698,6 +749,19 @@ export class KickEngine {
 		this.setCorrection(0);
 		hls.recoverMediaError();
 		if (!paused) this.play();
+	}
+
+	/**
+	 * After a decoding error, hls.js has just re-attached the video. That dropped what was buffered and
+	 * reset the speed. Unless the viewer had paused, hls.js also resumes playback.
+	 */
+	private onMediaReset(): void {
+		if (this.leaveLiveIfExpiring(this.resumeDate, this.wasPaused)) return;
+		this.setCorrection(0);
+		// hls.js picks the quality itself from here on. Leave it at that if the chosen one keeps failing.
+		const now = Date.now();
+		if (now - this.lastResetAt > MEDIA_RECOVERY_WINDOW_MS) this.applyQuality();
+		this.lastResetAt = now;
 	}
 
 	/** The recording is gone from the server: go back to the live feed. */
@@ -746,7 +810,8 @@ export class KickEngine {
 				this.networkRetries <= 1 &&
 				!hls.latestLevelDetails &&
 				Date.now() - this.loadedAt < STARTUP_GRACE_MS;
-			if (this.followLive || date === null) this.load("live", null);
+			if (this.followLive || date === null)
+				this.load("live", null, this.pausedByViewer);
 			else if (
 				!this.recordingUrl ||
 				refused ||
@@ -761,8 +826,43 @@ export class KickEngine {
 		}
 	}
 
+	/**
+	 * Following live, but the live feed has ended. Kick says that the stream hasn't, so it may go on in
+	 * another feed, for example once the streamer has reconnected.
+	 */
+	private get awaitingFeed(): boolean {
+		return (
+			this.isLive &&
+			this.mode === "live" &&
+			this.followLive &&
+			this.playlistEnded
+		);
+	}
+
+	/** Looks for the feed that the stream goes on in. The last frame stays on screen until it's there. */
+	private async findFeed(): Promise<void> {
+		if (this.feedCheckAt === Infinity) return;
+		this.feedCheckAt = Infinity;
+		const { hls } = this;
+		let url: string | null = null;
+		try {
+			const next = await this.opts.refreshLiveUrl();
+			if (next && (await isOnAir(next))) url = next;
+		} catch (err) {
+			log.debug("kick player: no new live feed yet", err);
+		}
+		if (hls !== this.hls) return;
+		this.feedCheckAt = Date.now() + FEED_CHECK_MS;
+		if (!url || !this.awaitingFeed) return;
+		this.liveUrl = url;
+		// Without new media, the old feed's delivery delay only grew.
+		this.liveTarget = LIVE_TARGET_INITIAL_S;
+		this.load("live", null, this.pausedByViewer);
+	}
+
 	private fail(): void {
 		this.networkRetries = 0;
+		this.mediaRecoveries = [];
 		this.error = "Playback failed";
 		this.destroyHls();
 		this.opts.onChange();
@@ -888,16 +988,16 @@ export class KickEngine {
 
 	private readonly onPause = (): void => {
 		// A paused viewer has chosen to fall behind; don't drag them back on resume.
-		// (Ignore the pause that swapping sources can cause.)
-		const now = Date.now();
-		if (!this.hls || now - this.loadedAt <= 1000) return;
+		// (Ignore the pauses that swapping sources and reaching the end cause.)
+		if (!this.hls || !this.pausedByViewer) return;
+		this.wasPaused = true;
 		if (this.followLive || this.wantsLive)
-			this.refollowUntil = now + BRIEF_PAUSE_MS;
-		this.followLive = false;
-		if (!this.video.ended) this.wantsLive = false;
+			this.refollowUntil = Date.now() + BRIEF_PAUSE_MS;
+		this.followLive = this.wantsLive = false;
 	};
 
 	private readonly onPlay = (): void => {
+		this.wasPaused = false;
 		if (Date.now() < this.refollowUntil) {
 			if (this.mode === "live") this.followLive = true;
 			else this.wantsLive = true;
@@ -906,6 +1006,17 @@ export class KickEngine {
 	};
 
 	// ── helpers ─────────────────────────────────────────────────────────────
+
+	/** Nothing will be added to what's playing: hls.js has stopped refreshing the playlist. */
+	private get playlistEnded(): boolean {
+		return this.hls?.latestLevelDetails?.live === false;
+	}
+
+	/** Browsers also pause at the end and without a source, which isn't the viewer's doing. */
+	private get pausedByViewer(): boolean {
+		if (!this.hls) return this.wasPaused;
+		return this.video.paused && (!this.video.ended || this.wasPaused);
+	}
 
 	private liveTargetDate(): number {
 		return this.clock.now() - this.liveTarget * 1000;
@@ -1120,12 +1231,18 @@ export class KickEngine {
 		if (!this.hls) return;
 		const pos = this.positionDate();
 		if (pos !== null) this.resumeDate = pos;
-		this.wasPaused = this.video.paused;
+		this.wasPaused = this.pausedByViewer;
 		if (!this.video.seeking) this.bufferedSeek = null;
 		const now = Date.now();
 		const settled = now - this.loadedAt > STARTUP_GRACE_MS;
 
-		if (pos !== null && settled && this.shouldLeaveLive(pos, now)) {
+		// The end of a feed is as close to live as it gets.
+		if (this.mode === "live" && this.video.ended && !this.pausedByViewer)
+			this.followLive = true;
+		if (this.awaitingFeed) {
+			this.feedCheckAt ||= now + FEED_CHECK_MS;
+			if (now >= this.feedCheckAt) void this.findFeed();
+		} else if (pos !== null && settled && this.shouldLeaveLive(pos, now)) {
 			// Someone following live only gets here when the connection hung or the computer slept.
 			if (this.followLive && this.userRate >= 1 && !this.video.paused)
 				this.goLive();
