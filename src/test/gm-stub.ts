@@ -54,13 +54,20 @@ export function GM_unregisterMenuCommand(): void {}
 
 interface XhrDetails {
 	url: string;
+	timeout?: number;
 	onload?: (res: { status: number; responseText: string }) => void;
 	onerror?: () => void;
+	ontimeout?: () => void;
 }
-type XhrHandler = (url: string) => { status: number; body: unknown } | null;
+type XhrHandler = (
+	url: string,
+) => { status: number; body: unknown } | "timeout" | null;
 let xhrHandler: XhrHandler = () => null;
 
-/** Answers GM_xmlhttpRequest calls, with text or JSON; return null to simulate a network error. */
+/**
+ * Answers GM_xmlhttpRequest calls, with text or JSON. Return null to simulate a network error, or
+ * "timeout" for a request that never gets an answer.
+ */
 export function setXhrHandler(handler: XhrHandler): void {
 	xhrHandler = handler;
 }
@@ -68,7 +75,9 @@ export function setXhrHandler(handler: XhrHandler): void {
 export function GM_xmlhttpRequest(details: XhrDetails): void {
 	queueMicrotask(() => {
 		const res = xhrHandler(details.url);
-		if (!res) details.onerror?.();
+		if (res === "timeout")
+			setTimeout(() => details.ontimeout?.(), details.timeout);
+		else if (!res) details.onerror?.();
 		else
 			details.onload?.({
 				status: res.status,

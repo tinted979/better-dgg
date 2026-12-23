@@ -14,13 +14,14 @@ export class HttpError extends Error {
 export function gmGetText(
 	url: string,
 	headers: Record<string, string> = {},
+	timeout = 15_000,
 ): Promise<string> {
 	return new Promise((resolve, reject) => {
 		GM_xmlhttpRequest({
 			method: "GET",
 			url,
 			headers,
-			timeout: 15_000,
+			timeout,
 			onload: (res) => {
 				if (res.status >= 200 && res.status < 300) resolve(res.responseText);
 				else reject(new HttpError(res.status, url));
@@ -31,6 +32,7 @@ export function gmGetText(
 	});
 }
 
-export async function gmGetJson<T>(url: string): Promise<T> {
-	return JSON.parse(await gmGetText(url, { Accept: "application/json" })) as T;
+export async function gmGetJson<T>(url: string, timeout?: number): Promise<T> {
+	const headers = { Accept: "application/json" };
+	return JSON.parse(await gmGetText(url, headers, timeout)) as T;
 }

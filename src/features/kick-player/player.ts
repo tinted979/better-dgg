@@ -1,12 +1,25 @@
-import Hls from "hls.js";
 import { log } from "../../lib/log";
 import { HttpError } from "../../lib/request";
 import { getSetting } from "../../lib/settings";
 import { Controls, MUTED_KEY, QUALITY_KEY, VOLUME_KEY } from "./controls";
 import { AUTO, KickEngine } from "./engine";
-import { fetchChannel, fetchRecordingUrl, type KickChannel } from "./kick-api";
+import {
+	fetchChannel,
+	fetchLiveChannel,
+	fetchRecordingUrl,
+	type LiveChannel,
+} from "./kick-api";
 
 const POLL_MS = 60_000;
+/** At first, ask for the channel again until this long has passed if Kick can't be reached. */
+const LOOKUP_MS = 10_000;
+const LOOKUP_RETRY_MS = 2000;
+/** Short, so that a request that gets no answer leaves time for another one. */
+const LOOKUP_TIMEOUT_MS = 5000;
+
+/** Whether Kick answered and refused, so that asking again right away won't help. */
+const isRefusal = (err: unknown): boolean =>
+	err instanceof HttpError && err.status < 500;
 
 /** One replaced Kick embed: looks the channel up, plays it and keeps it current. */
 export class KickPlayer {
@@ -28,14 +41,15 @@ export class KickPlayer {
 		this.root = this.controls.root;
 	}
 
-	/** Rejects when the stream can't be played here, so the caller can put Kick's embed back. */
-	async start(): Promise<void> {
-		if (!Hls.isSupported()) throw new Error("this browser can't play HLS");
-		const channel = await fetchChannel(this.slug);
+	/**
+	 * Plays `channel`, or else looks it up. Rejects when there's nothing to play, so the caller can put
+	 * Kick's embed back.
+	 */
+	async start(channel: LiveChannel | null = null): Promise<void> {
+		channel ??= await this.lookUp();
 		if (this.destroyed) return;
-		if (!channel.isLive || !channel.playbackUrl)
-			throw new Error(`${this.slug} is offline`);
-		this.startEngine(channel, channel.playbackUrl);
+		if (!channel) throw new Error(`${this.slug} is offline`);
+		this.startEngine(channel);
 		this.pollTimer = window.setInterval(() => this.poll(), POLL_MS);
 	}
 
@@ -49,14 +63,32 @@ export class KickPlayer {
 		this.video.load();
 	}
 
-	private startEngine(channel: KickChannel, liveUrl: string): void {
+	/** Doesn't give up at once: Kick's embed would start playing, only to be replaced again later. */
+	private async lookUp(): Promise<LiveChannel | null> {
+		const giveUpAt = Date.now() + LOOKUP_MS;
+		while (!this.destroyed) {
+			try {
+				return await fetchLiveChannel(this.slug, LOOKUP_TIMEOUT_MS);
+			} catch (err) {
+				if (this.destroyed) break;
+				if (isRefusal(err) || Date.now() >= giveUpAt) throw err;
+				log.debug("kick player: channel lookup failed", err);
+			}
+			await new Promise((resolve) =>
+				window.setTimeout(resolve, LOOKUP_RETRY_MS),
+			);
+		}
+		return null;
+	}
+
+	private startEngine(channel: LiveChannel): void {
 		const autoMuted = this.engine?.autoMuted ?? false;
 		const paused = this.engine?.keepPaused ?? false;
 		this.engine?.destroy();
 		this.livestreamId = channel.livestreamId;
 		const engine = new KickEngine({
 			video: this.video,
-			liveUrl,
+			liveUrl: channel.playbackUrl,
 			startTime: channel.startTime,
 			quality: getSetting(QUALITY_KEY, AUTO),
 			refreshLiveUrl: () => this.fetchLiveUrl(),
@@ -75,8 +107,7 @@ export class KickPlayer {
 			const channel = await fetchChannel(this.slug);
 			return channel.isLive ? channel.playbackUrl : null;
 		} catch (err) {
-			// Kick answered and refused, so asking again won't help.
-			if (err instanceof HttpError && err.status < 500) return null;
+			if (isRefusal(err)) return null;
 			throw err;
 		}
 	}
@@ -98,17 +129,14 @@ export class KickPlayer {
 		try {
 			const channel = await fetchChannel(this.slug);
 			if (this.destroyed) return;
-			if (
-				channel.isLive &&
-				channel.playbackUrl &&
-				channel.livestreamId !== this.livestreamId
-			) {
+			const { isLive, playbackUrl } = channel;
+			if (isLive && playbackUrl && channel.livestreamId !== this.livestreamId) {
 				log.debug(`kick player: ${this.slug} started a new stream`);
-				this.startEngine(channel, channel.playbackUrl);
+				this.startEngine({ ...channel, playbackUrl });
 				return;
 			}
-			this.engine?.setLive(channel.isLive);
-			if (channel.isLive) await this.findRecording();
+			this.engine?.setLive(isLive);
+			if (isLive) await this.findRecording();
 		} catch (err) {
 			log.debug("kick player: channel poll failed", err);
 		}
