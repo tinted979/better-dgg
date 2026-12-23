@@ -289,6 +289,111 @@ describe("network errors", () => {
 	});
 });
 
+describe("segments of the recording that fail", () => {
+	/** Seconds behind the server of the position asked for. */
+	const BEHIND = 600;
+
+	beforeEach(() => {
+		create();
+		playLive();
+		engine.setRecording(RECORDING);
+		engine.seekToDate(Date.now() - BEHIND * 1000);
+	});
+
+	/** The playlist has loaded, but no segment. */
+	function loadPlaylistOnly(): string {
+		FakeHls.last.parseManifest(HEIGHTS);
+		return FakeHls.last.loadPlaylist(recordingPlaylist());
+	}
+
+	it("are requested again when the connection is lost for a moment", () => {
+		playRecording();
+		const hls = FakeHls.last;
+		expect(hls.retriesSegment(0)).toBe(true);
+		expect(hls.retriesSegment(0, 5)).toBe(true);
+		expect(hls.retriesSegment(0, 6)).toBe(false);
+		// As hls.js does by itself.
+		expect(hls.retriesSegment(503)).toBe(true);
+		expect(hls.retriesSegment(404)).toBe(false);
+	});
+
+	it.each([0, 503])(
+		"aren't skipped when the connection stays away (status %i)",
+		async (code) => {
+			playRecording();
+			await run(5000);
+			const hls = FakeHls.last;
+			const position = Date.now() - BEHIND * 1000;
+			hls.skipSegment(code);
+			hls.skipSegment(code);
+			// Or it would go on skipping.
+			expect(hls.stopLoad).toHaveBeenCalled();
+			await vi.advanceTimersByTimeAsync(0);
+
+			expect(FakeHls.last).not.toBe(hls);
+			expect(FakeHls.last.url).toBe(RECORDING);
+			expect(video.paused).toBe(false);
+			expect(startsBehind(playRecording())).toBeCloseTo(
+				(Date.now() - position) / 1000,
+				0,
+			);
+		},
+	);
+
+	it("are loaded again after one was skipped and then the playlist failed", async () => {
+		playRecording();
+		const hls = FakeHls.last;
+		hls.skipSegment();
+		hls.fail("networkError", "levelLoadError");
+		await vi.advanceTimersByTimeAsync(0);
+		expect(hls.startLoad).not.toHaveBeenCalled();
+		expect(startsBehind(playRecording())).toBeCloseTo(BEHIND, 0);
+	});
+
+	it("are left out when only single ones are broken", async () => {
+		playRecording();
+		const hls = FakeHls.last;
+		for (let i = 0; i < 3; i++) {
+			hls.skipSegment();
+			hls.emit(FakeHls.Events.FRAG_BUFFERED);
+			await run(1000);
+		}
+		// These don't exist, so trying again wouldn't help.
+		for (let i = 0; i < 3; i++) hls.skipSegment(404);
+		await run(1000);
+		expect(FakeHls.last).toBe(hls);
+		expect(hls.stopLoad).not.toHaveBeenCalled();
+	});
+
+	it("don't change where playback starts", () => {
+		expect(startsBehind(loadPlaylistOnly())).toBeCloseTo(BEHIND, 0);
+		// hls.js reads the start again from the playlist of another quality, or a newer one.
+		const again = FakeHls.last.loadPlaylist(recordingPlaylist());
+		expect(startsBehind(again)).toBeCloseTo(BEHIND, 0);
+
+		FakeHls.last.emit(FakeHls.Events.FRAG_BUFFERED);
+		const playing = FakeHls.last.loadPlaylist(recordingPlaylist());
+		expect(startsBehind(playing)).toBeNull();
+	});
+
+	it("don't bring back an earlier position asked for", () => {
+		loadPlaylistOnly();
+		engine.seekToDate(Date.now() - 1_200_000);
+		const playlist = FakeHls.last.loadPlaylist(recordingPlaylist());
+		expect(startsBehind(playlist)).toBeCloseTo(1200, 0);
+	});
+
+	it("don't lose the position when nothing has loaded yet", async () => {
+		loadPlaylistOnly();
+		const failed = FakeHls.last;
+		failed.fail("networkError", "fragLoadError", 503);
+		await vi.advanceTimersByTimeAsync(0);
+		expect(failed.startLoad).not.toHaveBeenCalled();
+		expect(FakeHls.last).not.toBe(failed);
+		expect(startsBehind(playRecording())).toBeCloseTo(BEHIND, 0);
+	});
+});
+
 describe("media errors", () => {
 	it("recovers from any number of them spread over a long stream", async () => {
 		create();

@@ -1,4 +1,4 @@
-import type { ErrorData, LevelDetails } from "hls.js";
+import type { ErrorData, LevelDetails, LoadPolicy } from "hls.js";
 import Hls from "hls.js";
 import { log } from "../../lib/log";
 import { gmGetText } from "../../lib/request";
@@ -111,6 +111,30 @@ const STARTUP_GRACE_MS = 5_000;
 const BRIEF_PAUSE_MS = 1_000;
 /** Network errors are retried until something plays, waiting twice as long each time up to this. */
 const NETWORK_RETRY_MAX_MS = 15_000;
+/**
+ * hls.js's own values for loading segments, except that it also retries requests that got no answer
+ * (status 0). hls.js takes those for blocked by the browser and skips the segment, but here the
+ * connection was lost, often for less time than the buffer lasts.
+ */
+const RECORDING_LOAD_POLICY: LoadPolicy = {
+	default: {
+		maxTimeToFirstByteMs: 10_000,
+		maxLoadTimeMs: 120_000,
+		timeoutRetry: { maxNumRetry: 4, retryDelayMs: 0, maxRetryDelayMs: 0 },
+		errorRetry: {
+			maxNumRetry: 6,
+			retryDelayMs: 1000,
+			maxRetryDelayMs: 8000,
+			shouldRetry: (config, count, _isTimeout, response, retry) =>
+				retry || (response?.code === 0 && count < (config?.maxNumRetry ?? 0)),
+		},
+	},
+};
+/**
+ * hls.js skips a segment that keeps failing. That's right for a single broken one, but this many in
+ * a row mean that the connection is gone.
+ */
+const SKIPS_BEFORE_RETRY = 2;
 /** Tell the viewer once this many retries in a row have failed. */
 const RETRIES_BEFORE_NOTICE = 3;
 /** Give up when decoding fails more often than this within the window. */
@@ -179,7 +203,10 @@ export class KickEngine {
 	private correctionEndedAt = 0;
 	private lastDebugAt = 0;
 	private pendingStart: number | null = null;
+	/** `pendingStart` still has to go into the next playlist (see `rewrite`). */
 	private awaitingStart = false;
+	/** Segments of the recording that hls.js skipped in a row. This session won't load them again. */
+	private skipped = 0;
 	/** Server-clock ms last playing or asked for: stands in for the position until a frame is shown. */
 	private resumeDate: number | null = null;
 	/** As of the last tick: re-attaching the video pauses it without an event. */
@@ -352,6 +379,7 @@ export class KickEngine {
 	}
 
 	private seekInRecording(segments: Segment[], date: number): void {
+		this.pendingStart = date;
 		const t = timeForDate(segments, date, true);
 		if (t !== null) {
 			// Until something has loaded, browsers take 0 as no position at all.
@@ -461,6 +489,7 @@ export class KickEngine {
 		this.mode = mode;
 		this.pendingStart = startDate;
 		this.awaitingStart = true;
+		this.skipped = 0;
 		this.resumeDate = startDate;
 		this.lowLatency = false;
 		// A requested position is where the viewer wants to be, not a delay to catch up on.
@@ -493,6 +522,7 @@ export class KickEngine {
 			enableWebVTT: false,
 			enableIMSC1: false,
 			enableCEA708Captions: false,
+			...(mode === "dvr" && { fragLoadPolicy: RECORDING_LOAD_POLICY }),
 		});
 		this.hls = hls;
 		hls.on(Hls.Events.MANIFEST_PARSED, () => {
@@ -507,6 +537,8 @@ export class KickEngine {
 		hls.on(Hls.Events.FRAG_BUFFERED, () => {
 			this.networkRetries = 0;
 			this.error = null;
+			this.awaitingStart = false;
+			this.skipped = 0;
 		});
 		hls.on(Hls.Events.ERROR, (_e, data) => this.onError(hls, data));
 		hls.loadSource(url);
@@ -545,7 +577,9 @@ export class KickEngine {
 
 		let startDate: number | null = null;
 		if (this.awaitingStart) {
-			this.awaitingStart = false;
+			// While the recording's first segment fails, hls.js reads the start again from whichever
+			// playlist it has by then. So all of them need it until something is buffered.
+			if (live) this.awaitingStart = false;
 			startDate = this.pendingStart;
 			if (live) startDate = this.liveStartDate(text, startDate);
 			// Without a start, hls.js would play a complete recording from the beginning.
@@ -614,7 +648,12 @@ export class KickEngine {
 
 	private onError(hls: Hls, data: ErrorData): void {
 		if (hls !== this.hls) return;
-		if (!data.fatal) {
+		const status = data.response?.code ?? 0;
+		const refused = status >= 400 && status < 500;
+		if (!refused && this.connectionLost(data)) {
+			// As hls.js does after a fatal error. Otherwise it would skip one segment after another.
+			hls.stopLoad();
+		} else if (!data.fatal) {
 			// hls.js has just re-attached the video, which dropped what was buffered.
 			if (data.details === Hls.ErrorDetails.MEDIA_SOURCE_REQUIRES_RESET)
 				this.leaveLiveIfExpiring(this.resumeDate, this.wasPaused);
@@ -624,11 +663,23 @@ export class KickEngine {
 
 		if (data.type === Hls.ErrorTypes.MEDIA_ERROR) this.recoverMedia(hls);
 		else if (data.type === Hls.ErrorTypes.NETWORK_ERROR) {
-			const status = data.response?.code ?? 0;
-			if (this.mode === "dvr" && status >= 400 && status < 500)
-				this.dropRecording();
+			if (this.mode === "dvr" && refused) this.dropRecording();
 			else this.scheduleRetry(hls);
 		} else this.fail();
+	}
+
+	/**
+	 * Whether hls.js has now skipped several of the recording's segments in a row. To hls.js that
+	 * isn't fatal, because it takes the recording for a live stream (see `stripEndlist`).
+	 */
+	private connectionLost(data: ErrorData): boolean {
+		if (
+			this.mode !== "dvr" ||
+			data.type !== Hls.ErrorTypes.NETWORK_ERROR ||
+			!data.frag?.gap
+		)
+			return false;
+		return ++this.skipped >= SKIPS_BEFORE_RETRY;
 	}
 
 	private recoverMedia(hls: Hls): void {
@@ -670,9 +721,10 @@ export class KickEngine {
 
 	private async retry(hls: Hls): Promise<void> {
 		if (this.mode === "dvr") {
-			// hls.js can only resume loading once it has the manifest.
-			if (hls.levels.length) hls.startLoad();
-			else this.load("dvr", this.wantedDate());
+			// hls.js only knows where to resume once something is buffered, and won't load what it skipped.
+			if (this.awaitingStart || this.skipped > 0)
+				this.load("dvr", this.wantedDate());
+			else hls.startLoad();
 			return;
 		}
 
