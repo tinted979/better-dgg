@@ -32,6 +32,13 @@ function serveChannel(id: number | null): void {
 	);
 }
 
+async function startPlayer(): Promise<void> {
+	player = new KickPlayer("destiny", () => {});
+	video = player.root.querySelector("video") as HTMLVideoElement;
+	({ state } = createFakeVideo(video));
+	await player.start();
+}
+
 const nextPoll = () => vi.advanceTimersByTimeAsync(60_000);
 
 beforeEach(async () => {
@@ -41,10 +48,7 @@ beforeEach(async () => {
 	resetGmStub();
 	FakeHls.instances = [];
 	serveChannel(1);
-	player = new KickPlayer("destiny", () => {});
-	video = player.root.querySelector("video") as HTMLVideoElement;
-	({ state } = createFakeVideo(video));
-	await player.start();
+	await startPlayer();
 });
 
 afterEach(() => {
@@ -191,6 +195,266 @@ it.each([true, false])(
 		expect(video.paused).toBe(false);
 	},
 );
+
+/** Plays a live feed that goes from `length` seconds ago until now, `behind` seconds behind. */
+function playFeed(length: number, behind = 2): void {
+	const segments = Array.from({ length: length / 2 }, (_, i) => {
+		const date = new Date(Date.now() - (length - 2 * i) * 1000).toISOString();
+		return `#EXT-X-PROGRAM-DATE-TIME:${date}\n#EXTINF:2,\n${i}.ts`;
+	});
+	FakeHls.last.loadPlaylist(["#EXTM3U", ...segments].join("\n"));
+	FakeHls.last.liveSyncPosition = length - 2;
+	state.readyState = 4;
+	state.currentTime = length - behind;
+	state.bufferedEnd = length;
+}
+
+describe("when the streamer restarts", () => {
+	/** Seconds that the seek bar covers. */
+	const duration = () =>
+		Number(
+			player.root.querySelector<HTMLInputElement>(".bdgg-kp__seek-range")?.max,
+		);
+	const recordings = vi.fn(async (_url: string) =>
+		Response.json({ data: { source: RECORDING } }),
+	);
+
+	/** Kick names stream `id`, which started `age` seconds ago. The list of videos may be behind. */
+	function serveStream(id: number, age: number, listed = id): void {
+		const start = new Date(Date.now() - age * 1000)
+			.toISOString()
+			.slice(0, 19)
+			.replace("T", " ");
+		setXhrHandler((url) => ({
+			status: 200,
+			body: new URL(url).pathname.endsWith("/videos")
+				? [{ id: listed, is_live: true, video: { uuid: `video-${listed}` } }]
+				: {
+						playback_url: "https://live.example/a.m3u8",
+						livestream: { id, is_live: true, start_time: start },
+					},
+		}));
+	}
+
+	/** The live feed breaks off, and the player loads it again from the same address. */
+	async function reconnect(): Promise<void> {
+		FakeHls.last.fail("networkError", "levelLoadError");
+		await vi.advanceTimersByTimeAsync(0);
+		expect(FakeHls.instances).toHaveLength(2);
+	}
+
+	/** Watching the old stream, an hour in. */
+	beforeEach(async () => {
+		player.destroy();
+		FakeHls.instances = [];
+		recordings.mockClear();
+		vi.stubGlobal("fetch", recordings);
+		serveStream(1, 3600);
+		await startPlayer();
+		playFeed(20);
+		await vi.advanceTimersByTimeAsync(250);
+		expect(duration()).toBeGreaterThan(3590);
+		expect(recordings).toHaveBeenCalledTimes(1);
+	});
+
+	it("isn't interrupted again once a retry has found the new stream", async () => {
+		serveStream(2, 4, 1);
+		await reconnect();
+		playFeed(4);
+		await vi.advanceTimersByTimeAsync(250);
+		expect(duration()).toBeLessThan(10);
+
+		// Its recording is looked up until it's listed.
+		serveStream(2, 60);
+		await nextPoll();
+		await nextPoll();
+		expect(FakeHls.instances).toHaveLength(2);
+		expect(recordings).toHaveBeenCalledTimes(2);
+		expect(recordings.mock.lastCall?.[0]).toContain("video-2");
+		expect(video.paused).toBe(false);
+	});
+
+	it("isn't interrupted when Kick only later says that it's a new stream", async () => {
+		await reconnect();
+		playFeed(10);
+		serveStream(2, 10);
+		await nextPoll();
+		await vi.advanceTimersByTimeAsync(250);
+		expect(FakeHls.instances).toHaveLength(2);
+		expect(duration()).toBeLessThan(80);
+		expect(recordings.mock.lastCall?.[0]).toContain("video-2");
+	});
+
+	it("moves to the new stream when the old one is still loaded", async () => {
+		await vi.advanceTimersByTimeAsync(40_000);
+		serveStream(2, 10);
+		await nextPoll();
+		expect(FakeHls.instances).toHaveLength(2);
+	});
+
+	it("keeps the recording when the same stream goes on", async () => {
+		await reconnect();
+		playFeed(20);
+		await nextPoll();
+		expect(FakeHls.instances).toHaveLength(2);
+		expect(recordings).toHaveBeenCalledTimes(1);
+		expect(duration()).toBeGreaterThan(3590);
+	});
+
+	it("doesn't give the new stream a recording that was looked up for the old one", async () => {
+		player.destroy();
+		FakeHls.instances = [];
+		let answer: (res: Response) => void = () => {};
+		recordings.mockReturnValueOnce(
+			new Promise((resolve) => {
+				answer = resolve;
+			}),
+		);
+		serveStream(1, 3600);
+		await startPlayer();
+		await reconnect();
+		playFeed(10);
+		serveStream(2, 10, 1);
+		await nextPoll();
+		answer(Response.json({ data: { source: RECORDING } }));
+		await vi.advanceTimersByTimeAsync(0);
+
+		// It still has none, so the player keeps asking.
+		recordings.mockClear();
+		serveStream(2, 70);
+		await nextPoll();
+		expect(recordings).toHaveBeenCalledTimes(1);
+		expect(recordings.mock.lastCall?.[0]).toContain("video-2");
+	});
+
+	it("keeps a paused viewer paused", async () => {
+		video.pause();
+		serveStream(2, 4, 1);
+		await reconnect();
+		playFeed(4);
+		await nextPoll();
+		expect(duration()).toBeLessThan(80);
+		expect(FakeHls.instances).toHaveLength(2);
+		expect(video.paused).toBe(true);
+	});
+
+	it("goes on for a viewer whose background tab the browser had paused", async () => {
+		const hidden = vi.spyOn(document, "hidden", "get").mockReturnValue(true);
+		video.muted = true;
+		video.pause();
+		serveStream(2, 4);
+		await reconnect();
+		playFeed(4);
+		await vi.advanceTimersByTimeAsync(250);
+		expect(FakeHls.instances).toHaveLength(2);
+		expect(video.paused).toBe(false);
+		hidden.mockRestore();
+	});
+
+	it.each([
+		[0.5, 1],
+		[2, 2],
+	])("ends slow motion, but not catching up (%s×)", async (chosen, rate) => {
+		const speed = () => video.defaultPlaybackRate;
+		for (const label of ["Settings", "Speed", `${chosen}×`])
+			player.root
+				.querySelector<HTMLElement>(`[aria-label="${label}"]`)
+				?.click();
+		expect(speed()).toBe(chosen);
+		serveStream(2, 20);
+		await reconnect();
+		playFeed(20, 15);
+		await vi.advanceTimersByTimeAsync(250);
+		expect(duration()).toBeLessThan(30);
+		expect(FakeHls.instances).toHaveLength(2);
+		expect(speed()).toBe(rate);
+		// Without skipping anything.
+		expect(video.currentTime).toBe(5);
+	});
+
+	it.each([
+		["is playing already", true],
+		["isn't playing yet", false],
+	])(
+		"notices when Kick had left the id out until then, and it %s",
+		async (_name, playing) => {
+			player.destroy();
+			FakeHls.instances = [];
+			const start_time = "2026-01-01 00:00:00";
+			setXhrHandler(() => ({
+				status: 200,
+				body: {
+					playback_url: "https://live.example/a.m3u8",
+					livestream: { is_live: true, start_time },
+				},
+			}));
+			await startPlayer();
+			playFeed(20);
+			await vi.advanceTimersByTimeAsync(20_000);
+			if (playing) {
+				await reconnect();
+				playFeed(10);
+			}
+			serveStream(2, 10);
+			await nextPoll();
+			expect(FakeHls.instances).toHaveLength(playing ? 2 : 1);
+			if (!playing) {
+				await reconnect();
+				playFeed(40);
+			}
+			await vi.advanceTimersByTimeAsync(250);
+			expect(FakeHls.instances).toHaveLength(2);
+			expect(duration()).toBeGreaterThan(30);
+			expect(duration()).toBeLessThan(80);
+			expect(recordings.mock.lastCall?.[0]).toContain("video-2");
+		},
+	);
+
+	it("does nothing once the player was removed", async () => {
+		serveStream(2, 4);
+		FakeHls.last.fail("networkError", "levelLoadError");
+		vi.advanceTimersByTime(0);
+		player.destroy();
+		await vi.advanceTimersByTimeAsync(120_000);
+		expect(FakeHls.instances).toHaveLength(1);
+	});
+});
+
+describe("Kick's answers", () => {
+	/** An answer without the stream's id. */
+	const NO_ID = -1;
+
+	function serveId(id: number | null): void {
+		serveChannel(id);
+		if (id === NO_ID)
+			setXhrHandler(() => ({
+				status: 200,
+				body: {
+					playback_url: "https://live.example/a.m3u8",
+					livestream: { is_live: true },
+				},
+			}));
+	}
+
+	it.each([
+		["that leave out the id once", [1, NO_ID, 1], 1],
+		["that have the id only later", [NO_ID, 1, 1], 1],
+		["that are out of date after a new stream", [1, 2, 1, 2], 2],
+		["that name a stream from before the page was opened", [2, 1, 2], 1],
+		["about a stream after a break", [1, null, 2], 2],
+		["about a new stream after the id was left out", [NO_ID, 1, NO_ID, 2], 2],
+	])("%s", async (_name, ids, loads) => {
+		player.destroy();
+		FakeHls.instances = [];
+		serveId(ids[0] ?? null);
+		await startPlayer();
+		for (const id of ids.slice(1)) {
+			serveId(id);
+			await nextPoll();
+		}
+		expect(FakeHls.instances).toHaveLength(loads);
+	});
+});
 
 describe("the first lookup", () => {
 	let next: KickPlayer;
