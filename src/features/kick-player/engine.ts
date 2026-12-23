@@ -333,6 +333,33 @@ export class KickEngine {
 		this.opts.onChange();
 	}
 
+	/**
+	 * Call when the streamer has started a new stream. All of a channel's streams are at the same
+	 * address, so the live feed may be the new one's already: when it has loaded something from after
+	 * the start. Then this goes on with that and returns true. Otherwise the new stream needs an
+	 * engine of its own.
+	 */
+	continueAs(startTime: number | null): boolean {
+		const pos = this.positionDate();
+		if (
+			this.mode !== "live" ||
+			startTime === null ||
+			pos === null ||
+			pos + this.bufferAhead() * 1000 <= startTime
+		)
+			return false;
+		this.isLive = true;
+		this.streamStart = startTime;
+		this.recordingUrl = null;
+		this.recordingEnd = null;
+		this.recordingStalled = false;
+		// Stalls may have been the last stream's fault.
+		this.liveAutoCap = null;
+		this.capHold = STALL_CAP_HOLD_MS;
+		this.raiseAutoQuality();
+		return true;
+	}
+
 	// ── timeline ────────────────────────────────────────────────────────────
 
 	timeline(): Timeline | null {

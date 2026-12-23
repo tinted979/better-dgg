@@ -1695,6 +1695,84 @@ describe("the end of the stream", () => {
 	});
 });
 
+describe("a new stream of the same channel", () => {
+	it("goes on in the live feed that's playing already", async () => {
+		create();
+		engine.setRecording(RECORDING);
+		playLive();
+		await run(2000);
+		engine.setLive(false);
+		FakeHls.last.loadPlaylist(recordingPlaylist());
+		engine.setLive(true);
+		playLive();
+		await run(2000);
+		const loads = FakeHls.instances.length;
+
+		const start = Date.now() - 20_000;
+		expect(engine.continueAs(start)).toBe(true);
+		expect(FakeHls.instances).toHaveLength(loads);
+		expect(engine.hasRecording).toBe(false);
+		expect(engine.timeline()?.start).toBe(start);
+		// Where the old stream's recording ended says nothing about this one.
+		engine.setLive(false);
+		expect(engine.timeline()).toBeNull();
+	});
+
+	it("is playing once something from after its start has loaded", () => {
+		create();
+		playLive();
+		expect(engine.continueAs(Date.now())).toBe(false);
+		expect(engine.continueAs(Date.now() - 1)).toBe(true);
+	});
+
+	it("is live, even if the last one had ended", () => {
+		create();
+		playLive();
+		engine.setLive(false);
+		expect(engine.continueAs(Date.now() - 20_000)).toBe(true);
+		expect(engine.live).toBe(true);
+	});
+
+	it("uses its own recording, although the last one's had stopped growing", async () => {
+		create();
+		playLive();
+		engine.setRecording(RECORDING);
+		engine.seekToDate(Date.now() - 80_000);
+		playRecording(80, 70);
+		await run(10_000);
+		playLive(24);
+		await run(1000);
+		expect(engine.mode).toBe("live");
+
+		engine.continueAs(Date.now() - 30_000);
+		engine.setRecording("https://rec.example/next.m3u8");
+		video.pause();
+		await runLive(30_000);
+		expect(FakeHls.last.url).toBe("https://rec.example/next.m3u8");
+	});
+
+	it.each([
+		["the live feed is still the old one", 0, () => {}],
+		["nothing has loaded yet", 20_000, () => create()],
+		[
+			"the viewer is in the recording",
+			3_000_000,
+			() => {
+				engine.setRecording(RECORDING);
+				engine.seekToDate(Date.now() - 600_000);
+				playRecording();
+			},
+		],
+	])("needs another engine when %s", (_name, age, prepare) => {
+		create();
+		playLive();
+		const first = engine;
+		prepare();
+		expect(engine.continueAs(Date.now() - age)).toBe(false);
+		if (first !== engine) first.destroy();
+	});
+});
+
 describe("latency", () => {
 	it("is right for a stream loaded after the computer slept", () => {
 		create();
@@ -1862,6 +1940,25 @@ describe("auto quality on the live feed", () => {
 		await run(200_000);
 		expect(loading()).toBe(720);
 		await run(60_000);
+		expect(loading()).toBe(1080);
+	});
+
+	it("comes back up at once for a new stream", async () => {
+		state.clientHeight = 1080;
+		create();
+		playLive();
+		await run(6000);
+		await stall(6);
+		await run(125_000);
+		await stall(6);
+		expect(loading()).toBe(720);
+		expect(engine.continueAs(Date.now() - 20_000)).toBe(true);
+		expect(loading()).toBe(1080);
+
+		// It doesn't wait longer because of the last stream's stalls, either.
+		await stall(6);
+		expect(loading()).toBe(720);
+		await run(125_000);
 		expect(loading()).toBe(1080);
 	});
 });

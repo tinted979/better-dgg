@@ -7,6 +7,7 @@ import {
 	fetchChannel,
 	fetchLiveChannel,
 	fetchRecordingUrl,
+	type KickChannel,
 	type LiveChannel,
 } from "./kick-api";
 
@@ -28,6 +29,8 @@ export class KickPlayer {
 	private readonly controls: Controls;
 	private engine: KickEngine | null = null;
 	private livestreamId: number | null = null;
+	/** A new stream that the engine may be loading the live feed of. */
+	private next: LiveChannel | null = null;
 	private pollTimer = 0;
 	private destroyed = false;
 
@@ -85,14 +88,17 @@ export class KickPlayer {
 		const autoMuted = this.engine?.autoMuted ?? false;
 		const paused = this.engine?.keepPaused ?? false;
 		this.engine?.destroy();
-		this.livestreamId = channel.livestreamId;
+		this.setStream(channel);
 		const engine = new KickEngine({
 			video: this.video,
 			liveUrl: channel.playbackUrl,
 			startTime: channel.startTime,
 			quality: getSetting(QUALITY_KEY, AUTO),
 			refreshLiveUrl: () => this.fetchLiveUrl(),
-			onChange: () => this.controls.render(),
+			onChange: () => {
+				this.continueAsNext();
+				this.controls.render();
+			},
 		});
 		// Still muted from the last stream: keep offering to unmute.
 		engine.autoMuted = autoMuted;
@@ -102,10 +108,35 @@ export class KickPlayer {
 		void this.findRecording();
 	}
 
+	private setStream({ livestreamId }: KickChannel): void {
+		this.livestreamId = livestreamId;
+		this.next = null;
+	}
+
+	/** Ids only go up. Kick's answers can be a bit out of date, and name an earlier stream again. */
+	private isNewStream({ livestreamId }: KickChannel): boolean {
+		return livestreamId !== null && livestreamId > (this.livestreamId ?? 0);
+	}
+
+	/** Moves on to the next stream without interrupting playback, if its live feed is what's playing. */
+	private continueAsNext(): boolean {
+		const { engine, next } = this;
+		if (!next || !engine?.continueAs(next.startTime)) return false;
+		log.debug(`kick player: ${this.slug}'s new stream is playing already`);
+		this.setStream(next);
+		// Like in an engine of its own, slow motion ends, and only a viewer who paused has to press play.
+		// Faster playback goes on: it ends by itself at live.
+		if (engine.rate < 1) engine.setRate(1);
+		if (this.video.paused && !engine.keepPaused) engine.goLive();
+		void this.findRecording();
+		return true;
+	}
+
 	private async fetchLiveUrl(): Promise<string | null> {
 		try {
-			const channel = await fetchChannel(this.slug);
-			return channel.isLive ? channel.playbackUrl : null;
+			const channel = await fetchLiveChannel(this.slug);
+			if (channel && this.isNewStream(channel)) this.next = channel;
+			return channel?.playbackUrl ?? null;
 		} catch (err) {
 			if (isRefusal(err)) return null;
 			throw err;
@@ -113,13 +144,13 @@ export class KickPlayer {
 	}
 
 	private async findRecording(): Promise<void> {
-		const engine = this.engine;
+		const { engine, livestreamId } = this;
 		if (!engine || engine.hasRecording) return;
 		try {
-			const url = await fetchRecordingUrl(this.slug, this.livestreamId);
-			if (url && engine === this.engine) engine.setRecording(url);
-			else if (!url)
-				log.debug(`kick player: no recording yet for ${this.slug}`);
+			const url = await fetchRecordingUrl(this.slug, livestreamId);
+			if (engine !== this.engine || livestreamId !== this.livestreamId) return;
+			if (url) engine.setRecording(url);
+			else log.debug(`kick player: no recording yet for ${this.slug}`);
 		} catch (err) {
 			log.debug("kick player: recording lookup failed", err);
 		}
@@ -130,10 +161,18 @@ export class KickPlayer {
 			const channel = await fetchChannel(this.slug);
 			if (this.destroyed) return;
 			const { isLive, playbackUrl } = channel;
-			if (isLive && playbackUrl && channel.livestreamId !== this.livestreamId) {
-				log.debug(`kick player: ${this.slug} started a new stream`);
-				this.startEngine({ ...channel, playbackUrl });
-				return;
+			if (isLive && playbackUrl && this.isNewStream(channel)) {
+				const next = { ...channel, playbackUrl };
+				this.next = next;
+				if (this.continueAsNext()) return;
+				if (this.livestreamId !== null) {
+					log.debug(`kick player: ${this.slug} started a new stream`);
+					this.startEngine(next);
+					return;
+				}
+				// Kick had left the id out so far, so it's most likely still the same stream. If it isn't,
+				// `next` takes effect once its feed plays.
+				this.livestreamId = next.livestreamId;
 			}
 			this.engine?.setLive(isLive);
 			if (isLive) await this.findRecording();
