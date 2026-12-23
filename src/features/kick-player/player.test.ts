@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { FakeHls } from "../../test/fake-hls";
-import { FakeResizeObserver } from "../../test/fake-video";
+import { createFakeVideo, FakeResizeObserver } from "../../test/fake-video";
 import { resetGmStub, setXhrHandler } from "../../test/gm-stub";
 import { KickPlayer } from "./player";
 
@@ -8,39 +8,47 @@ vi.mock("hls.js", async () => ({
 	default: (await import("../../test/fake-hls")).FakeHls,
 }));
 
+const RECORDING = "https://rec.example/master.m3u8";
+
 let player: KickPlayer;
+let video: HTMLVideoElement;
+let state: ReturnType<typeof createFakeVideo>["state"];
 
 const message = () =>
 	player.root.querySelector<HTMLElement>(".bdgg-kp__message");
 
-function serveChannel(id: number): void {
+/** What Kick says from now on. Without an id, the channel is offline. */
+function serveChannel(id: number | null): void {
 	setXhrHandler((url) =>
 		url.endsWith("/videos")
-			? { status: 200, body: [] }
+			? { status: 200, body: [{ id, is_live: true, video: { uuid: "v" } }] }
 			: {
 					status: 200,
 					body: {
 						playback_url: "https://live.example/a.m3u8",
-						livestream: { id, is_live: true },
+						livestream: id === null ? null : { id, is_live: true },
 					},
 				},
 	);
 }
 
+const nextPoll = () => vi.advanceTimersByTimeAsync(60_000);
+
 beforeEach(async () => {
 	vi.useFakeTimers();
 	vi.stubGlobal("ResizeObserver", FakeResizeObserver);
-	vi.spyOn(HTMLMediaElement.prototype, "play").mockResolvedValue();
+	vi.stubGlobal("fetch", async () => new Response(null, { status: 404 }));
 	resetGmStub();
 	FakeHls.instances = [];
 	serveChannel(1);
 	player = new KickPlayer("destiny", () => {});
+	video = player.root.querySelector("video") as HTMLVideoElement;
+	({ state } = createFakeVideo(video));
 	await player.start();
 });
 
 afterEach(() => {
 	player.destroy();
-	vi.restoreAllMocks();
 	vi.unstubAllGlobals();
 	vi.useRealTimers();
 });
@@ -70,15 +78,14 @@ it("stops when Kick refuses, until it says that the stream is live", async () =>
 });
 
 it("still offers to unmute after a new stream starts", async () => {
-	const video = player.root.querySelector("video");
 	const unmute = player.root.querySelector<HTMLElement>(".bdgg-kp__unmute");
-	vi.mocked(HTMLMediaElement.prototype.play).mockRejectedValueOnce(
+	vi.mocked(video.play).mockRejectedValueOnce(
 		new DOMException("no sound without a click", "NotAllowedError"),
 	);
 	serveChannel(2);
 	await vi.advanceTimersByTimeAsync(60_000);
 	expect(FakeHls.instances).toHaveLength(2);
-	expect(video?.muted).toBe(true);
+	expect(video.muted).toBe(true);
 	expect(unmute?.hidden).toBe(false);
 
 	serveChannel(3);
@@ -86,3 +93,101 @@ it("still offers to unmute after a new stream starts", async () => {
 	expect(FakeHls.instances).toHaveLength(3);
 	expect(unmute?.hidden).toBe(false);
 });
+
+it("doesn't play a new stream for a viewer who had paused the last one", async () => {
+	video.pause();
+	serveChannel(null);
+	await nextPoll();
+	serveChannel(2);
+	await nextPoll();
+	expect(FakeHls.instances).toHaveLength(2);
+	expect(video.paused).toBe(true);
+
+	// Nor the one after that, when it fails at once and Kick refuses.
+	serveChannel(3);
+	await nextPoll();
+	expect(FakeHls.instances).toHaveLength(3);
+	setXhrHandler(() => ({ status: 403, body: {} }));
+	FakeHls.last.fail("networkError", "manifestLoadError");
+	await vi.advanceTimersByTimeAsync(0);
+	expect(message()?.textContent).toContain("Playback failed");
+	serveChannel(3);
+	await nextPoll();
+	expect(FakeHls.instances).toHaveLength(4);
+	expect(video.paused).toBe(true);
+
+	video.play();
+	serveChannel(4);
+	await nextPoll();
+	expect(FakeHls.instances).toHaveLength(5);
+	expect(video.paused).toBe(false);
+});
+
+it("plays a new stream after the browser had paused a muted video in the background", async () => {
+	const hidden = vi.spyOn(document, "hidden", "get").mockReturnValue(true);
+	video.muted = true;
+	video.pause();
+	serveChannel(2);
+	await nextPoll();
+	expect(video.paused).toBe(false);
+
+	// With sound, only the viewer pauses there, for example with a media key.
+	video.muted = false;
+	video.pause();
+	serveChannel(3);
+	await nextPoll();
+	expect(video.paused).toBe(true);
+	hidden.mockRestore();
+
+	// Nor does the browser do it in a visible tab.
+	await video.play();
+	video.muted = true;
+	video.pause();
+	serveChannel(4);
+	await nextPoll();
+	expect(video.paused).toBe(true);
+});
+
+it("plays a new stream after the last one had failed", async () => {
+	setXhrHandler(() => ({ status: 403, body: {} }));
+	FakeHls.last.fail("networkError", "levelLoadError");
+	await vi.advanceTimersByTimeAsync(1000);
+	expect(message()?.textContent).toContain("Playback failed");
+	serveChannel(2);
+	await nextPoll();
+	expect(FakeHls.instances).toHaveLength(2);
+	expect(video.paused).toBe(false);
+});
+
+it.each([true, false])(
+	"plays a new stream for a viewer who had watched the last one to its end (recording: %s)",
+	async (recorded) => {
+		if (recorded)
+			vi.stubGlobal("fetch", async () =>
+				Response.json({ data: { source: RECORDING } }),
+			);
+		await nextPoll();
+		FakeHls.last.loadPlaylist(
+			`#EXTM3U\n#EXT-X-PROGRAM-DATE-TIME:${new Date().toISOString()}\n#EXTINF:10,\n0.ts\n#EXT-X-ENDLIST`,
+		);
+		state.readyState = 2;
+		state.currentTime = 10;
+		state.ended = state.paused = true;
+		await vi.advanceTimersByTimeAsync(1000);
+
+		// The recording takes over, paused, and the viewer looks around in it.
+		serveChannel(null);
+		await nextPoll();
+		expect(FakeHls.last.url === RECORDING).toBe(recorded);
+		if (recorded) {
+			expect(video.paused).toBe(true);
+			document.body.dispatchEvent(
+				new KeyboardEvent("keydown", { key: "ArrowLeft", bubbles: true }),
+			);
+		}
+
+		serveChannel(2);
+		await nextPoll();
+		expect(video.paused).toBe(false);
+	},
+);
