@@ -2,6 +2,17 @@
 
 What changed for people using the script, newest first. Versions follow [Semantic Versioning](https://semver.org), and the format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.1.4] - 2026-12-23
+
+### Fixed
+
+- Kick player: pausing for a while or going back a little no longer throws you back to live.
+- Kick player: pressing the skip keys several times, or clicking the seek bar again while it's loading, takes you where you asked.
+- Kick player: changing the quality while you're a bit behind live keeps your place.
+- Kick player: when you're watching faster than normal, a short hiccup no longer resets the speed and jumps to live.
+- Kick player: when a stream ends while you're watching live, you see its last few seconds instead of starting again from the beginning.
+- Kick player: when you're rewound, losing your connection for a while no longer freezes playback or skips far ahead.
+
 ## [0.1.3] - 2026-12-22
 
 ### Changed
