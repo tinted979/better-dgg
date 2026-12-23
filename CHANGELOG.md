@@ -2,6 +2,19 @@
 
 What changed for people using the script, newest first. Versions follow [Semantic Versioning](https://semver.org), and the format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.1.6] - 2026-12-23
+
+### Changed
+
+- Kick player: on touch screens, tapping the video shows the controls instead of pausing. Use the pause button to pause.
+
+### Fixed
+
+- Kick player: if you had paused, it stays paused when the channel starts a new stream, instead of playing with sound.
+- Kick player: after you click a button or drag a slider, Space pauses and the arrow keys work for the player again.
+- Kick player: scrolling over the volume no longer pauses a muted stream when you haven't clicked anything on the page yet.
+- Kick player: on touch screens, tapping no longer presses buttons that are hidden, and the controls hide again after you've used them.
+
 ## [0.1.5] - 2026-12-23
 
 ### Fixed
