@@ -63,7 +63,9 @@ export class FakeHls {
 		MEDIA_SOURCE_REQUIRES_RESET: "mediaSourceRequiresReset",
 	};
 	static readonly DefaultConfig = { loader: FakeLoader };
-	static readonly isSupported = () => true;
+	static isSupported(): boolean {
+		return true;
+	}
 
 	static instances: FakeHls[] = [];
 	/** The instance created last. */

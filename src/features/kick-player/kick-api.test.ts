@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { resetGmStub, setXhrHandler } from "../../test/gm-stub";
 import {
 	fetchChannel,
+	fetchLiveChannel,
 	fetchRecordingUrl,
 	findLiveVodId,
 	parseChannel,
@@ -9,7 +10,10 @@ import {
 } from "./kick-api";
 
 beforeEach(() => resetGmStub());
-afterEach(() => vi.unstubAllGlobals());
+afterEach(() => {
+	vi.unstubAllGlobals();
+	vi.useRealTimers();
+});
 
 describe("parseChannel", () => {
 	it("reads the live stream", () => {
@@ -53,12 +57,16 @@ describe("findLiveVodId", () => {
 		{ id: 1, is_live: false, video: { uuid: "old-uuid" } },
 	];
 
-	it("prefers the entry matching the livestream id", () => {
+	it("finds the entry matching the livestream id", () => {
 		expect(findLiveVodId(videos, 1)).toBe("old-uuid");
+		expect(findLiveVodId(videos, 2)).toBe("live-uuid");
 	});
 
-	it("falls back to the live entry", () => {
-		expect(findLiveVodId(videos, 99)).toBe("live-uuid");
+	it("doesn't take the stream before for one that isn't listed yet", () => {
+		expect(findLiveVodId(videos, 99)).toBeNull();
+	});
+
+	it("takes the live entry if the livestream's id is unknown", () => {
 		expect(findLiveVodId(videos, null)).toBe("live-uuid");
 	});
 
@@ -86,11 +94,36 @@ describe("requests", () => {
 		await expect(fetchChannel("destiny")).rejects.toThrow("403");
 	});
 
+	it.each([
+		["offline", { livestream: null, playback_url: "https://x/a.m3u8" }],
+		["live without a playlist", { livestream: { id: 5, is_live: true } }],
+	])("has no live channel when it's %s", async (_name, body) => {
+		setXhrHandler(() => ({ status: 200, body }));
+		await expect(fetchLiveChannel("destiny")).resolves.toBeNull();
+	});
+
+	it("asks for the videos at an address that browsers can't have stored", async () => {
+		const urls: string[] = [];
+		setXhrHandler((url) => {
+			urls.push(url);
+			return { status: 200, body: [] };
+		});
+		vi.useFakeTimers();
+		await fetchRecordingUrl("destiny", 5);
+		vi.advanceTimersByTime(60_000);
+		await fetchRecordingUrl("destiny", 5);
+		expect(new Set(urls).size).toBe(2);
+	});
+
 	it("resolves the recording through DGG's VOD endpoint", async () => {
-		setXhrHandler(() => ({
-			status: 200,
-			body: [{ id: 5, is_live: true, video: { uuid: "abc" } }],
-		}));
+		setXhrHandler((url) =>
+			new URL(url).pathname === "/api/v2/channels/destiny/videos"
+				? {
+						status: 200,
+						body: [{ id: 5, is_live: true, video: { uuid: "abc" } }],
+					}
+				: null,
+		);
 		const fetchMock = vi.fn(async () =>
 			Response.json({
 				data: { source: "https://stream.kick.com/master.m3u8" },

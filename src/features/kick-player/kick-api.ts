@@ -10,6 +10,8 @@ export interface KickChannel {
 	startTime: number | null;
 }
 
+export type LiveChannel = KickChannel & { playbackUrl: string };
+
 interface ChannelResponse {
 	playback_url?: string | null;
 	livestream?: {
@@ -46,23 +48,39 @@ export function parseChannel(json: ChannelResponse): KickChannel {
 	};
 }
 
-/** The recording id of the current stream: the entry matching the livestream id, else any live one. */
+/**
+ * The recording id of the current stream. Without the livestream's id, that's the live entry. With it,
+ * a live entry that doesn't match is the stream before, because the list is a bit behind.
+ */
 export function findLiveVodId(
 	videos: VideoEntry[],
 	livestreamId: number | null,
 ): string | null {
 	if (!Array.isArray(videos)) return null;
-	const entry =
-		videos.find((v) => livestreamId !== null && v.id === livestreamId) ??
-		videos.find((v) => v.is_live);
+	const entry = videos.find((v) =>
+		livestreamId === null ? v.is_live : v.id === livestreamId,
+	);
 	return entry?.video?.uuid ?? null;
 }
 
 const kickUrl = (slug: string, path = "") =>
 	`https://kick.com/api/v2/channels/${encodeURIComponent(slug)}${path}`;
 
-export async function fetchChannel(slug: string): Promise<KickChannel> {
-	return parseChannel(await gmGetJson<ChannelResponse>(kickUrl(slug)));
+export async function fetchChannel(
+	slug: string,
+	timeout?: number,
+): Promise<KickChannel> {
+	return parseChannel(await gmGetJson<ChannelResponse>(kickUrl(slug), timeout));
+}
+
+/** The channel if it has a stream to play, else null. */
+export async function fetchLiveChannel(
+	slug: string,
+	timeout?: number,
+): Promise<LiveChannel | null> {
+	const channel = await fetchChannel(slug, timeout);
+	const { isLive, playbackUrl } = channel;
+	return isLive && playbackUrl ? { ...channel, playbackUrl } : null;
 }
 
 /**
@@ -74,7 +92,12 @@ export async function fetchRecordingUrl(
 	slug: string,
 	livestreamId: number | null,
 ): Promise<string | null> {
-	const videos = await gmGetJson<VideoEntry[]>(kickUrl(slug, "/videos"));
+	// Kick lets browsers keep this list for 4 hours. A new address every minute gets around that, and
+	// viewers who ask in the same minute can still share an answer from Kick's CDN.
+	const minute = Math.floor(Date.now() / 60_000);
+	const videos = await gmGetJson<VideoEntry[]>(
+		kickUrl(slug, `/videos?t=${minute}`),
+	);
 	const vodId = findLiveVodId(videos, livestreamId);
 	if (!vodId) return null;
 
