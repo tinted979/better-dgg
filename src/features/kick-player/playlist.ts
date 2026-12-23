@@ -69,6 +69,17 @@ export function timeForDate(
 	return null;
 }
 
+/** Close enough to the end of a playlist to count as its end, with a little left to play. */
+const NEAR_END_S = 2;
+
+/** Timeline position just before the end of a playlist. Null without dates. */
+export function nearEnd(segments: Segment[]): number | null {
+	const first = segments[0];
+	const last = segments.at(-1);
+	if (!first || last?.date == null) return null;
+	return Math.max(first.start, last.start + last.duration - NEAR_END_S);
+}
+
 /**
  * IVS stamps live playlists with X-SERVER-TIME when the playback session is created (by its first
  * media playlist request) and repeats it afterwards. Returns the newest stamp in ms.
@@ -133,8 +144,8 @@ export interface RewriteOptions {
 	expandPrefetch?: boolean;
 	/** Start playback at this wall-clock time (ms), via EXT-X-START. Earlier dates clamp to the first segment. */
 	startDate?: number | null;
-	/** Ignore `startDate` when it lands less than this many seconds after the first segment. */
-	minStartOffset?: number;
+	/** Start just before the end at the latest. Otherwise hls.js picks the start when `startDate` is past it. */
+	clampEnd?: boolean;
 }
 
 /** Adjusts a media playlist before hls.js parses it. Multivariant playlists pass through unchanged. */
@@ -144,8 +155,11 @@ export function rewritePlaylist(text: string, opts: RewriteOptions): string {
 	if (opts.expandPrefetch) out = expandPrefetch(out);
 
 	if (opts.startDate != null) {
-		const offset = timeForDate(parseSegments(out), opts.startDate, true);
-		if (offset !== null && offset >= (opts.minStartOffset ?? 0)) {
+		const segments = parseSegments(out);
+		const latest = opts.clampEnd ? nearEnd(segments) : null;
+		let offset = timeForDate(segments, opts.startDate, true);
+		if (latest !== null) offset = Math.min(offset ?? latest, latest);
+		if (offset !== null) {
 			out = out
 				.replace(/^#EXT-X-START:.*$/gm, "")
 				.replace(
