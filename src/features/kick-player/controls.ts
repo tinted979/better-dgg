@@ -46,6 +46,9 @@ function setFill(input: HTMLInputElement): void {
 	input.style.setProperty("--bdgg-kp-fill", `${pct}%`);
 }
 
+const isIn = (node: Node, ev: Event): boolean =>
+	ev.target instanceof Node && node.contains(ev.target);
+
 function sortQualities(labels: string[]): string[] {
 	const key = (l: string) => {
 		const [h = "0", fps = "30"] = l.split("p");
@@ -86,6 +89,12 @@ export class Controls {
 	private menuKey = "";
 	private dragging = false;
 	private overBar = false;
+	/** Whether the page was last pressed with a finger. */
+	private touch = false;
+	/** Whether a mouse, pen or finger pressed something in the player, and its click hasn't come yet. */
+	private pressed = false;
+	/** Whether the video has played with sound, so that the browser allows it. */
+	private soundAllowed = false;
 	private hideTimer = 0;
 	private readonly cleanup: (() => void)[] = [];
 
@@ -287,13 +296,16 @@ export class Controls {
 
 		this.listen(this.surface, "click", () => {
 			if (this.menuView) this.closeMenu();
-			else this.togglePlay();
+			// A finger has no other way to bring the controls back, so it pauses with the button.
+			else if (!this.touch || v.paused) this.togglePlay();
+			this.wake();
 		});
 		this.listen(this.surface, "dblclick", () => this.toggleFullscreen());
 		this.listen(this.playBtn, "click", () => this.togglePlay());
 		this.listen(this.muteBtn, "click", () => this.toggleMute());
 		this.listen(this.unmute, "click", () => this.toggleMute());
 		this.listen(this.volume, "input", () => {
+			if (this.unmutingWouldPause()) return;
 			v.volume = Number(this.volume.value) / 100;
 			v.muted = v.volume === 0;
 		});
@@ -304,6 +316,7 @@ export class Controls {
 				const wheel = ev as WheelEvent;
 				if (wheel.deltaY === 0) return;
 				wheel.preventDefault();
+				if (this.unmutingWouldPause()) return;
 				this.changeVolume(wheel.deltaY < 0 ? 0.05 : -0.05);
 			},
 			{ passive: false },
@@ -332,29 +345,55 @@ export class Controls {
 			this.seekTip.hidden = true;
 		});
 
-		this.listen(this.root, "mousemove", () => this.wake());
+		// Not for fingers, nor "mousemove", which browsers also send for a tap, right before its click:
+		// that would then land on a control that was still hidden.
+		this.listen(this.root, "pointermove", (ev) => {
+			if (ev.pointerType === "touch") return;
+			this.overBar = isIn(this.bar, ev);
+			this.wake();
+		});
 		this.listen(this.root, "mouseleave", () => {
 			this.root.classList.toggle("bdgg-kp--idle", !this.video.paused);
 		});
-		this.listen(this.bar, "mouseenter", () => {
-			this.overBar = true;
-			this.wake();
-		});
-		this.listen(this.bar, "mouseleave", () => {
+		// A resting mouse also "leaves" when the bar hides, which mustn't bring it back.
+		this.listen(this.bar, "pointerleave", (ev) => {
 			this.overBar = false;
-			this.wake();
+			if (ev.pointerType === "touch") this.wake();
 		});
+
+		// A control that was clicked keeps the focus, and with it Space and the arrow keys. Clicks
+		// from the keyboard have no count.
+		this.listen(this.root, "click", (ev) => {
+			if (this.pressed && ev.detail > 0) this.takeFocus();
+			this.pressed = false;
+		});
+		// Dragging a slider can end outside the player. Wait until the browser is done with the drag.
+		for (const slider of [this.seek, this.volume])
+			this.listen(slider, "pointerup", () => {
+				if (!this.pressed) return;
+				window.setTimeout(() => {
+					this.takeFocus();
+					// The click of a tap is still to come.
+					this.pressed = this.touch;
+				}, 0);
+			});
 		this.listen(document, "keydown", (ev) => this.onKey(ev as KeyboardEvent));
 		this.listen(
 			document,
 			"pointerdown",
 			(ev) => {
+				const { pointerType, pressure } = ev as PointerEvent;
+				this.touch = pointerType === "touch";
+				// Screen readers click without pressure, and need the focus to stay where it is.
+				this.pressed = isIn(this.root, ev) && (this.touch || pressure > 0);
+				// A mouse left on the bar doesn't leave it when a finger taps elsewhere.
+				if (this.touch) this.overBar = isIn(this.bar, ev);
 				// The video's own click handler closes the menu; doing it here too would make that
 				// same click pause.
 				if (
 					this.menuView &&
 					ev.target !== this.surface &&
-					!(ev.target instanceof Node && this.settingsWrap.contains(ev.target))
+					!isIn(this.settingsWrap, ev)
 				)
 					this.closeMenu();
 			},
@@ -413,6 +452,11 @@ export class Controls {
 		this.wake();
 	}
 
+	/** Gives the keyboard back to the player, unless the menu is using it. */
+	private takeFocus(): void {
+		if (!this.menuView) this.root.focus({ preventScroll: true });
+	}
+
 	// ── actions ─────────────────────────────────────────────────────────────
 
 	private togglePlay(): void {
@@ -430,6 +474,21 @@ export class Controls {
 		} else {
 			v.muted = true;
 		}
+	}
+
+	/**
+	 * Browsers can pause a muted video that gets its sound back before the viewer has clicked or
+	 * pressed anything on the page. Scrolling and dragging with a finger don't count. Some viewers may
+	 * have sound without that, which only shows once it has played.
+	 */
+	private unmutingWouldPause(): boolean {
+		const v = this.video;
+		if (!v.paused && !v.muted && v.volume > 0) this.soundAllowed = true;
+		return (
+			v.muted &&
+			!this.soundAllowed &&
+			navigator.userActivation?.hasBeenActive === false
+		);
 	}
 
 	private changeVolume(delta: number): void {

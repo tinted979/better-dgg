@@ -180,6 +180,11 @@ export class KickEngine {
 	mode: Mode = "live";
 	/** Set when the browser refused autoplay with sound and playback started muted instead. */
 	autoMuted = false;
+	/**
+	 * Whether the viewer pressed pause, so that a new stream should wait for them too. `pausedByViewer`
+	 * doesn't tell: a recording that takes over from an ended feed is paused as well, for example.
+	 */
+	keepPaused = false;
 	/** Shown to the viewer while playback is broken. */
 	error: string | null = null;
 
@@ -274,8 +279,9 @@ export class KickEngine {
 		this.resizeObserver.observe(this.video);
 	}
 
-	start(): void {
-		this.load("live", null, false);
+	start(paused = false): void {
+		this.wasPaused = this.keepPaused = paused;
+		this.load("live", null, paused);
 	}
 
 	destroy(): void {
@@ -991,13 +997,15 @@ export class KickEngine {
 		// (Ignore the pauses that swapping sources and reaching the end cause.)
 		if (!this.hls || !this.pausedByViewer) return;
 		this.wasPaused = true;
+		// Browsers pause muted videos in background tabs by themselves.
+		this.keepPaused = !(document.hidden && this.video.muted);
 		if (this.followLive || this.wantsLive)
 			this.refollowUntil = Date.now() + BRIEF_PAUSE_MS;
 		this.followLive = this.wantsLive = false;
 	};
 
 	private readonly onPlay = (): void => {
-		this.wasPaused = false;
+		this.wasPaused = this.keepPaused = false;
 		if (Date.now() < this.refollowUntil) {
 			if (this.mode === "live") this.followLive = true;
 			else this.wantsLive = true;

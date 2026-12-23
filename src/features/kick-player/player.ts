@@ -51,6 +51,7 @@ export class KickPlayer {
 
 	private startEngine(channel: KickChannel, liveUrl: string): void {
 		const autoMuted = this.engine?.autoMuted ?? false;
+		const paused = this.engine?.keepPaused ?? false;
 		this.engine?.destroy();
 		this.livestreamId = channel.livestreamId;
 		const engine = new KickEngine({
@@ -65,7 +66,7 @@ export class KickPlayer {
 		engine.autoMuted = autoMuted;
 		this.engine = engine;
 		this.controls.setEngine(engine);
-		engine.start();
+		engine.start(paused);
 		void this.findRecording();
 	}
 

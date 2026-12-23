@@ -10,9 +10,8 @@ const READY_STATES = {
 };
 
 /** A video element whose playback state is set by hand through `state`. */
-export function createFakeVideo() {
+export function createFakeVideo(video = document.createElement("video")) {
 	Object.assign(HTMLMediaElement, READY_STATES);
-	const video = document.createElement("video");
 	const state = {
 		paused: true,
 		ended: false,
