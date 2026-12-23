@@ -105,6 +105,37 @@ describe("auto-hide", () => {
 	});
 });
 
+describe("seek bar", () => {
+	const seekBar = () => find(".bdgg-kp__seek-range") as HTMLInputElement;
+	const liveText = () => find(".bdgg-kp__live").textContent;
+
+	/** The last `seconds` of the stream. */
+	function playlist(seconds: number): string {
+		const segments = Array.from({ length: seconds / 10 }, (_, i) => {
+			const date = new Date(Date.now() - seconds * 1000 + i * 10_000);
+			return `#EXT-X-PROGRAM-DATE-TIME:${date.toISOString()}\n#EXTINF:10,\n${i}.ts`;
+		});
+		return ["#EXTM3U", ...segments].join("\n");
+	}
+
+	it("stays where the viewer put it while that loads", () => {
+		engine.setRecording("https://rec.example/master.m3u8");
+		FakeHls.last.loadPlaylist(playlist(30));
+		state.currentTime = 28;
+		engine.seekBy(-600);
+		FakeHls.last.loadPlaylist(playlist(3600));
+		state.readyState = 1;
+		controls.render();
+		expect(seekBar().max).toBe("3600");
+
+		seekBar().value = "1800";
+		seekBar().dispatchEvent(new Event("change"));
+		controls.render();
+		expect(seekBar().value).toBe("1800");
+		expect(liveText()).toContain("30:00");
+	});
+});
+
 describe("errors", () => {
 	it("shows the engine's error until playback is restarted", async () => {
 		const message = find(".bdgg-kp__message");

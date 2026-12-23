@@ -125,18 +125,14 @@ describe("rewritePlaylist", () => {
 		]);
 	});
 
-	it("skips the start offset when too close to the first segment or past the end", () => {
-		const tooEarly = rewritePlaylist(RECORDING, {
-			stripEndlist: false,
-			startDate: T0 + 5000,
-			minStartOffset: 12,
-		});
-		const pastEnd = rewritePlaylist(RECORDING, {
-			stripEndlist: false,
-			startDate: T0 + 60_000,
-		});
-		expect(tooEarly).not.toContain("EXT-X-START");
-		expect(pastEnd).not.toContain("EXT-X-START");
+	it("starts just before the end at the latest, if asked to", () => {
+		const start = (startDate: number, clampEnd?: boolean) =>
+			rewritePlaylist(RECORDING, { stripEndlist: false, startDate, clampEnd });
+		expect(start(T0 + 60_000)).not.toContain("EXT-X-START");
+		expect(start(T0 + 60_000, true)).toContain("TIME-OFFSET=34.500\n");
+		expect(start(Infinity, true)).toContain("TIME-OFFSET=34.500\n");
+		expect(start(T0 + 36_400, true)).toContain("TIME-OFFSET=34.500\n");
+		expect(start(T0 + 20_000, true)).toContain("TIME-OFFSET=20.000\n");
 	});
 
 	it("leaves multivariant playlists alone", () => {

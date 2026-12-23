@@ -7,6 +7,7 @@ import { createPlaylistLoader, type RequestTiming } from "./loader";
 import { MaxWindow } from "./max-window";
 import {
 	isMediaPlaylist,
+	nearEnd,
 	parseSegments,
 	pickLevelForHeight,
 	pickQuality,
@@ -69,12 +70,28 @@ const SLOW_DOWN_RATE = 0.97;
 const CORRECTION_COOLDOWN_MS = 5_000;
 /** Further than this behind the target with enough buffered, jump instead of speeding up. */
 const JUMP_THRESHOLD_S = 4;
-/** Leave the live feed for the recording when playback gets this close to its oldest segment. */
+/**
+ * Kick's live playlist lists about the last 30 seconds. The recording has everything, but it grows
+ * in steps: its end is anywhere from 2 to 40 seconds behind live. So a position that has just left
+ * the live playlist may not be in the recording yet, and is best played from what's buffered.
+ *
+ * A position this close to the oldest live segment counts as leaving the live playlist.
+ */
 const LIVE_LEAVE_MARGIN_MS = 6_000;
-/** A live start position must leave at least this much room, or the leave rule would bounce it straight back. */
-const LIVE_MIN_START_OFFSET_S = 12;
-/** Go back to the live feed when recording playback gets this close to the recording's end. */
+/** Then change to the recording once less than this is buffered: when it runs out, hls.js jumps to live. */
+const LIVE_LEAVE_BUFFER_S = 6;
+/** Or once this far behind live, where the recording is sure to have the position. */
+const RECORDING_MAX_LAG_MS = 45_000;
+/** Starting on the live feed any closer to its oldest segment risks losing it before it has loaded. */
+const LIVE_MIN_START_OFFSET_MS = 8_000;
+/** Moving there from the recording needs more: how far back live goes is an estimate by then. */
+const LIVE_RETURN_OFFSET_MS = 12_000;
+/** Loading a position again within the same live session, for example in another quality, takes less. */
+const LIVE_RELOAD_MARGIN_MS = 3_000;
+/** This close to the recording's end, go back to live or wait for more (see `shouldReturnToLive`). */
 const DVR_CATCHUP_MARGIN_MS = 4_000;
+/** A recording that ends further behind live than this has stopped growing. */
+const RECORDING_STALLED_MS = 60_000;
 /** Distance from the newest segment when the low-latency path isn't available. */
 const LIVE_SYNC_S = 6;
 /** Auto quality on the live feed steps down after this many stalls within the window. */
@@ -116,7 +133,7 @@ export interface Timeline {
 	start: number;
 	/** Server-clock ms of the live position. */
 	end: number;
-	/** Server-clock ms currently playing, if known. */
+	/** Server-clock ms playing or being loaded, if known. */
 	position: number | null;
 }
 
@@ -138,7 +155,11 @@ export class KickEngine {
 	private streamStart: number | null;
 	/** Date.now() minus the newest live frame's date; the live edge when the clock isn't synced. */
 	private edgeOffset: number | null = null;
+	/** The same for the oldest live segment, as of the last live playlist. */
+	private oldestLiveOffset: number | null = null;
 	private recordingEnd: number | null = null;
+	/** The recording stopped growing, as of its last playlist. */
+	private recordingStalled = false;
 	/** The current live session plays segments still being produced (see `expandPrefetch`). */
 	private lowLatency = false;
 	/** Keep latency at the target. Off once the viewer pauses or seeks back on their own. */
@@ -159,9 +180,16 @@ export class KickEngine {
 	private lastDebugAt = 0;
 	private pendingStart: number | null = null;
 	private awaitingStart = false;
-	/** Server-clock ms last playing or asked for: where to resume after an error. */
+	/** Server-clock ms last playing or asked for: stands in for the position until a frame is shown. */
 	private resumeDate: number | null = null;
+	/** As of the last tick: re-attaching the video pauses it without an event. */
+	private wasPaused = false;
 	private loadedAt = 0;
+	private seekedAt = 0;
+	/** Timeline position being sought that the live playlist no longer lists (see `finishBufferedSeek`). */
+	private bufferedSeek: number | null = null;
+	/** In the recording only because Kick had no live feed to offer: go back to live once it does. */
+	private wantsLive = false;
 	private stalls: number[] = [];
 	/** Auto quality cap on the live feed after repeated stalls. */
 	private liveAutoCap: number | null = null;
@@ -231,10 +259,19 @@ export class KickEngine {
 	}
 
 	setLive(isLive: boolean): void {
-		if (isLive === this.isLive) return;
+		if (isLive === this.isLive && !(isLive && this.wantsLive)) return;
+		const date = this.wantedDate();
 		this.isLive = isLive;
 		if (!isLive && this.mode === "live" && this.recordingUrl) {
-			this.load("dvr", this.positionDate() ?? this.resumeDate);
+			this.replaceLive(date);
+		} else if (isLive && this.mode === "dvr") {
+			// The stream hadn't ended after all. Playing up to the supposed end isn't pausing.
+			const paused =
+				this.hls !== null && this.video.paused && !this.video.ended;
+			if (this.wantsLive) this.load("live", null, paused);
+			// hls.js doesn't refresh a recording that was complete.
+			else if (this.hls?.latestLevelDetails?.live === false)
+				this.load("dvr", date, paused);
 		}
 		this.opts.onChange();
 	}
@@ -244,7 +281,7 @@ export class KickEngine {
 	timeline(): Timeline | null {
 		const end = this.edgeDate();
 		if (this.streamStart === null || end === null) return null;
-		return { start: this.streamStart, end, position: this.positionDate() };
+		return { start: this.streamStart, end, position: this.wantedDate() };
 	}
 
 	/** Seconds between Kick's server clock and the frame on screen. */
@@ -257,7 +294,7 @@ export class KickEngine {
 	/** Seconds behind the live position. */
 	behindLive(): number | null {
 		const end = this.edgeDate();
-		const pos = this.positionDate();
+		const pos = this.wantedDate();
 		return end === null || pos === null ? null : Math.max(0, end - pos) / 1000;
 	}
 
@@ -277,28 +314,66 @@ export class KickEngine {
 		}
 		this.followLive = false;
 		this.refollowUntil = 0;
+		this.wantsLive = false;
+		this.bufferedSeek = null;
+		this.seekedAt = Date.now();
 		this.resumeDate = date;
 
 		const segments = this.segments();
-		const oldest = segments[0]?.date ?? null;
-		const inLiveWindow =
-			this.mode === "live" &&
-			oldest !== null &&
-			date >= oldest + LIVE_LEAVE_MARGIN_MS;
-		if (this.mode === "dvr" || inLiveWindow || !this.recordingUrl) {
-			const t = timeForDate(segments, date, true);
-			if (t !== null) {
-				this.video.currentTime = t;
-				return;
-			}
-		}
+		if (!segments.length) this.seekWhileLoading(date);
+		else if (this.mode === "live") this.seekInLive(segments, date);
+		else this.seekInRecording(segments, date);
+	}
 
-		if (this.mode === "live" && this.recordingUrl) this.load("dvr", date);
-		else if (this.mode === "dvr" && this.isLive) this.load("live", date);
+	/** Without a playlist yet, or after giving up: (re)starts at `date`. */
+	private seekWhileLoading(date: number): void {
+		const mode =
+			!this.recordingUrl ||
+			(this.isLive && this.liveHas(date) && !this.surelyRecorded(date))
+				? "live"
+				: "dvr";
+		if (this.hls && this.awaitingStart && this.mode === mode)
+			this.pendingStart = date;
+		else this.load(mode, date);
+	}
+
+	private seekInLive(segments: Segment[], date: number): void {
+		const first = segments[0];
+		let t: number | null = null;
+		if (!this.expiring(date)) {
+			t = timeForDate(segments, date, true);
+		} else if (first?.date != null && !this.surelyRecorded(date)) {
+			const buffered = first.start + (date - first.date) / 1000;
+			if (this.bufferAhead(buffered) >= LIVE_LEAVE_BUFFER_S)
+				t = this.bufferedSeek = buffered;
+		}
+		if (t !== null) this.video.currentTime = t;
+		else this.load("dvr", date);
+	}
+
+	private seekInRecording(segments: Segment[], date: number): void {
+		const t = timeForDate(segments, date, true);
+		if (t !== null) {
+			// Until something has loaded, browsers take 0 as no position at all.
+			this.video.currentTime = Math.max(t, 0.001);
+			return;
+		}
+		if (this.isLive && this.liveHas(date)) {
+			this.load("live", date);
+			return;
+		}
+		// Too new for the recording and too old for live: wait for it at the recording's end. From
+		// there, skipping ahead goes on to live.
+		const end = nearEnd(segments);
+		const pos = this.positionDate();
+		// Browsers round the time they're given.
+		if (end !== null && end > this.video.currentTime + 0.1)
+			this.video.currentTime = end;
+		else if (this.isLive && pos !== null && date > pos) this.load("live", date);
 	}
 
 	seekBy(seconds: number): void {
-		const pos = this.positionDate();
+		const pos = this.wantedDate();
 		if (pos !== null) this.seekToDate(pos + seconds * 1000);
 	}
 
@@ -306,6 +381,9 @@ export class KickEngine {
 		if (!this.isLive) return;
 		if (this.mode === "live" && this.hls) {
 			this.followLive = true;
+			this.resumeDate = this.edgeDate();
+			this.pendingStart = null;
+			this.bufferedSeek = null;
 			const target = this.lowLatency
 				? timeForDate(this.segments(), this.liveTargetDate())
 				: this.hls.liveSyncPosition;
@@ -336,7 +414,7 @@ export class KickEngine {
 	setRate(rate: number): void {
 		this.userRate = rate;
 		// Slowing down is choosing to fall behind.
-		if (rate < 1) this.followLive = false;
+		if (rate < 1) this.followLive = this.wantsLive = false;
 		this.correcting = 0;
 		this.video.preservesPitch = true;
 		this.video.defaultPlaybackRate = rate;
@@ -377,6 +455,8 @@ export class KickEngine {
 		const url = mode === "live" ? this.liveUrl : this.recordingUrl;
 		if (!url || this.destroyed) return;
 		this.destroyHls();
+		// Browsers keep a position set before anything had loaded, and apply it to the next source.
+		this.video.currentTime = 0;
 		const session = ++this.session;
 		this.mode = mode;
 		this.pendingStart = startDate;
@@ -386,6 +466,8 @@ export class KickEngine {
 		// A requested position is where the viewer wants to be, not a delay to catch up on.
 		this.followLive = mode === "live" && startDate === null;
 		this.refollowUntil = 0;
+		if (mode === "live") this.wantsLive = false;
+		this.bufferedSeek = null;
 		// While retrying, the notice stays up until something plays.
 		if (this.networkRetries === 0) this.error = null;
 		this.loadedAt = Date.now();
@@ -433,6 +515,13 @@ export class KickEngine {
 		this.opts.onChange();
 	}
 
+	/** Plays the recording because there's no live feed, for as long as that lasts. */
+	private replaceLive(date: number | null): void {
+		const following = this.followLive;
+		this.load("dvr", date);
+		this.wantsLive = following;
+	}
+
 	private destroyHls(): void {
 		this.session++;
 		window.clearTimeout(this.retryTimer);
@@ -458,29 +547,34 @@ export class KickEngine {
 		if (this.awaitingStart) {
 			this.awaitingStart = false;
 			startDate = this.pendingStart;
-			if (live && this.lowLatency) {
-				// A requested position too close to expiring from the live window would bounce straight
-				// back to the recording; start at the live target instead.
-				const oldest = parseSegments(text)[0]?.date ?? null;
-				const roomy =
-					startDate !== null &&
-					oldest !== null &&
-					startDate >= oldest + LIVE_MIN_START_OFFSET_S * 1000;
-				if (!roomy) {
-					startDate = this.liveTargetDate();
-					this.followLive = true;
-				}
-			}
+			if (live) startDate = this.liveStartDate(text, startDate);
+			// Without a start, hls.js would play a complete recording from the beginning.
+			else if (!this.isLive) startDate ??= Infinity;
 		}
 		return rewritePlaylist(text, {
 			stripEndlist: !live && this.isLive,
 			expandPrefetch: live && this.lowLatency,
 			startDate,
-			minStartOffset:
-				live && !this.lowLatency && startDate !== null
-					? LIVE_MIN_START_OFFSET_S
-					: 0,
+			clampEnd: !live,
 		});
+	}
+
+	/** Where to start on the live feed: at the requested date if it's safe, else as near as possible. */
+	private liveStartDate(text: string, requested: number | null): number | null {
+		const oldest = parseSegments(text)[0]?.date ?? null;
+		let date = requested;
+		if (date !== null && oldest !== null)
+			date = Math.max(date, oldest + LIVE_MIN_START_OFFSET_MS);
+		// Without the server clock, hls.js picks the live position.
+		if (this.lowLatency) {
+			const target = this.liveTargetDate();
+			if (date === null || oldest === null || date >= target) {
+				date = target;
+				this.followLive = true;
+			}
+		}
+		this.resumeDate = date;
+		return date;
 	}
 
 	private onLevelLoaded(details: LevelDetails): void {
@@ -491,17 +585,41 @@ export class KickEngine {
 
 		if (this.mode === "live") {
 			this.edgeOffset = Date.now() - end;
+			if (first?.programDateTime != null)
+				this.oldestLiveOffset = Date.now() - first.programDateTime;
+			this.finishBufferedSeek();
 		} else {
 			this.recordingEnd = end;
 			if (first?.programDateTime != null)
 				this.streamStart = first.programDateTime;
 			this.edgeOffset ??= Date.now() - end;
+			const edge = this.edgeDate();
+			this.recordingStalled =
+				edge !== null && edge - end > RECORDING_STALLED_MS;
 		}
 		this.opts.onChange();
 	}
 
+	/**
+	 * When a playlist arrives during a seek to a position it no longer lists, hls.js has just jumped
+	 * to live, even though the position is buffered. Goes back there.
+	 */
+	private finishBufferedSeek(): void {
+		const target = this.bufferedSeek;
+		this.bufferedSeek = null;
+		if (target === null || !this.video.seeking) return;
+		if (Math.abs(this.video.currentTime - target) > 1)
+			this.video.currentTime = target;
+	}
+
 	private onError(hls: Hls, data: ErrorData): void {
-		if (!data.fatal || hls !== this.hls) return;
+		if (hls !== this.hls) return;
+		if (!data.fatal) {
+			// hls.js has just re-attached the video, which dropped what was buffered.
+			if (data.details === Hls.ErrorDetails.MEDIA_SOURCE_REQUIRES_RESET)
+				this.leaveLiveIfExpiring(this.resumeDate, this.wasPaused);
+			return;
+		}
 		log.warn(`kick player: ${this.mode} ${data.type} ${data.details}`);
 
 		if (data.type === Hls.ErrorTypes.MEDIA_ERROR) this.recoverMedia(hls);
@@ -523,7 +641,8 @@ export class KickEngine {
 			return;
 		}
 		this.mediaRecoveries.push(now);
-		// Recovering re-attaches the video, which pauses it and resets its speed.
+		// Recovering re-attaches the video, which drops what's buffered, pauses it and resets its speed.
+		if (this.leaveLiveIfExpiring()) return;
 		const { paused } = this.video;
 		this.setCorrection(0);
 		hls.recoverMediaError();
@@ -550,11 +669,10 @@ export class KickEngine {
 	}
 
 	private async retry(hls: Hls): Promise<void> {
-		const date = this.positionDate() ?? this.resumeDate;
 		if (this.mode === "dvr") {
 			// hls.js can only resume loading once it has the manifest.
 			if (hls.levels.length) hls.startLoad();
-			else this.load("dvr", date);
+			else this.load("dvr", this.wantedDate());
 			return;
 		}
 
@@ -568,11 +686,24 @@ export class KickEngine {
 			return;
 		}
 		if (hls !== this.hls) return;
+		const date = this.wantedDate();
 		if (url) {
 			this.liveUrl = url;
-			this.load("live", this.followLive ? null : date);
+			// Refused at once: usually an expired playlist. The position was fine for live a moment ago.
+			const refused =
+				this.networkRetries <= 1 &&
+				!hls.latestLevelDetails &&
+				Date.now() - this.loadedAt < STARTUP_GRACE_MS;
+			if (this.followLive || date === null) this.load("live", null);
+			else if (
+				!this.recordingUrl ||
+				refused ||
+				this.liveHas(date, LIVE_MIN_START_OFFSET_MS)
+			)
+				this.load("live", date);
+			else this.load("dvr", date);
 		} else if (this.recordingUrl) {
-			this.load("dvr", date);
+			this.replaceLive(date);
 		} else {
 			this.fail();
 		}
@@ -596,7 +727,7 @@ export class KickEngine {
 		if (this.qualityPref !== AUTO) {
 			const index = pickQuality(this.qualities(), this.qualityPref);
 			if (index >= 0 && (hls.autoLevelEnabled || hls.currentLevel !== index))
-				hls.currentLevel = index;
+				this.switchLevel(hls, index);
 			return;
 		}
 		if (this.mode === "dvr") {
@@ -604,7 +735,12 @@ export class KickEngine {
 			return;
 		}
 		const index = this.liveAutoLevel(hls);
-		if (index >= 0 && hls.currentLevel !== index) hls.currentLevel = index;
+		if (index >= 0 && hls.currentLevel !== index) this.switchLevel(hls, index);
+	}
+
+	/** Changes the quality at once, which drops what's buffered. */
+	private switchLevel(hls: Hls, index: number): void {
+		if (!this.leaveLiveIfExpiring()) hls.currentLevel = index;
 	}
 
 	private liveAutoLevel(hls: Hls): number {
@@ -667,7 +803,19 @@ export class KickEngine {
 			log.debug(`kick player: stalled, safety buffer ${this.safety}s`);
 			return;
 		}
+		const again = now - this.lastStallAt < STALL_WINDOW_MS;
 		this.lastStallAt = now;
+
+		// Running dry again and again this close to live: there's nothing left to catch up on.
+		if (
+			again &&
+			this.userRate > 1 &&
+			(this.latency() ?? Infinity) <= LIVE_TARGET_MAX_S
+		) {
+			this.setRate(1);
+			this.followLive = true;
+			return;
+		}
 
 		if (this.qualityPref !== AUTO) return;
 		this.stalls = this.stalls.filter((t) => now - t < STALL_WINDOW_MS);
@@ -691,12 +839,17 @@ export class KickEngine {
 		// (Ignore the pause that swapping sources can cause.)
 		const now = Date.now();
 		if (!this.hls || now - this.loadedAt <= 1000) return;
-		if (this.followLive) this.refollowUntil = now + BRIEF_PAUSE_MS;
+		if (this.followLive || this.wantsLive)
+			this.refollowUntil = now + BRIEF_PAUSE_MS;
 		this.followLive = false;
+		if (!this.video.ended) this.wantsLive = false;
 	};
 
 	private readonly onPlay = (): void => {
-		if (Date.now() < this.refollowUntil) this.followLive = true;
+		if (Date.now() < this.refollowUntil) {
+			if (this.mode === "live") this.followLive = true;
+			else this.wantsLive = true;
+		}
 		this.refollowUntil = 0;
 	};
 
@@ -720,6 +873,14 @@ export class KickEngine {
 		return this.hls?.playingDate?.getTime() ?? null;
 	}
 
+	/** Server-clock ms on screen or, until that's known, of the position being loaded. */
+	private wantedDate(): number | null {
+		return (
+			this.positionDate() ??
+			(this.followLive ? this.edgeDate() : this.resumeDate)
+		);
+	}
+
 	private edgeDate(): number | null {
 		if (this.isLive) {
 			if (this.clock.synced) return this.liveTargetDate();
@@ -728,11 +889,80 @@ export class KickEngine {
 		return this.recordingEnd;
 	}
 
-	private bufferAhead(): number {
-		const { buffered, currentTime } = this.video;
+	/** Whether the live feed goes back to `date`, with `room` (ms) to spare. */
+	private liveHas(date: number, room = 0): boolean {
+		return (
+			this.oldestLiveOffset === null ||
+			date >= Date.now() - this.oldestLiveOffset + room
+		);
+	}
+
+	/** Whether `date` is far enough behind live for the recording to have it. */
+	private surelyRecorded(date: number): boolean {
+		const edge = this.edgeDate();
+		return edge === null || edge - date > RECORDING_MAX_LAG_MS;
+	}
+
+	/** At the end of the recording: whether to go on in the live feed or wait for the recording to grow. */
+	private shouldReturnToLive(pos: number): boolean {
+		// Waiting beats skipping ahead, except for a viewer who is speeding up to get to live: they'd
+		// end up waiting here over and over.
+		return (
+			this.liveHas(pos, LIVE_RETURN_OFFSET_MS) ||
+			this.userRate > 1 ||
+			this.recordingStalled
+		);
+	}
+
+	/** On the live feed: whether to go on in the recording, because live is about to drop `pos`. */
+	private shouldLeaveLive(pos: number, now: number): boolean {
+		if (this.recordingStalled || !this.expiring(pos)) return false;
+		if (this.surelyRecorded(pos)) return true;
+		// The recording may not have it yet, so play what's buffered first. That's still filling right
+		// after a seek.
+		return (
+			this.bufferAhead() < LIVE_LEAVE_BUFFER_S &&
+			now - this.seekedAt > STARTUP_GRACE_MS
+		);
+	}
+
+	/** Whether `date` is leaving the live playlist, so that soon only what's buffered still has it. */
+	private expiring(date: number): boolean {
+		const oldest = this.segments()[0]?.date;
+		return (
+			this.mode === "live" &&
+			this.recordingUrl !== null &&
+			oldest != null &&
+			date < oldest + LIVE_LEAVE_MARGIN_MS
+		);
+	}
+
+	/**
+	 * Call when what's buffered is dropped: moves to the recording if live can't load the position
+	 * again. That depends on how far back live goes by now, not as of its last playlist (`expiring`).
+	 */
+	private leaveLiveIfExpiring(
+		date = this.positionDate(),
+		paused?: boolean,
+	): boolean {
+		if (
+			this.mode !== "live" ||
+			this.followLive ||
+			!this.recordingUrl ||
+			this.recordingStalled ||
+			date === null ||
+			this.liveHas(date, LIVE_RELOAD_MARGIN_MS)
+		)
+			return false;
+		this.load("dvr", date, paused);
+		return true;
+	}
+
+	private bufferAhead(from = this.video.currentTime): number {
+		const { buffered } = this.video;
 		for (let i = 0; i < buffered.length; i++) {
-			if (buffered.start(i) <= currentTime && currentTime <= buffered.end(i))
-				return buffered.end(i) - currentTime;
+			if (buffered.start(i) <= from && from <= buffered.end(i))
+				return buffered.end(i) - from;
 		}
 		return 0;
 	}
@@ -783,8 +1013,14 @@ export class KickEngine {
 		}
 
 		if (this.userRate !== 1) {
-			// Can't play faster than the stream is produced: back to normal on reaching live.
-			if (this.userRate > 1 && (error <= 0.3 || this.bufferAhead() < 1)) {
+			// Can't play faster than the stream is produced: back to normal on reaching live. Further
+			// back, little buffered only means that it's still loading.
+			if (
+				this.userRate > 1 &&
+				this.positionDate() !== null &&
+				this.atLiveEdge() &&
+				(error <= 0.3 || this.bufferAhead() < 1)
+			) {
 				this.setRate(1);
 				this.followLive = true;
 			}
@@ -832,14 +1068,17 @@ export class KickEngine {
 		if (!this.hls) return;
 		const pos = this.positionDate();
 		if (pos !== null) this.resumeDate = pos;
-		const settled = Date.now() - this.loadedAt > STARTUP_GRACE_MS;
+		this.wasPaused = this.video.paused;
+		if (!this.video.seeking) this.bufferedSeek = null;
+		const now = Date.now();
+		const settled = now - this.loadedAt > STARTUP_GRACE_MS;
 
-		if (pos !== null && settled && this.mode === "live" && this.recordingUrl) {
-			const oldest = this.segments()[0]?.date;
-			if (oldest != null && pos < oldest + LIVE_LEAVE_MARGIN_MS) {
-				this.load("dvr", pos);
-				return;
-			}
+		if (pos !== null && settled && this.shouldLeaveLive(pos, now)) {
+			// Someone following live only gets here when the connection hung or the computer slept.
+			if (this.followLive && this.userRate >= 1 && !this.video.paused)
+				this.goLive();
+			else this.load("dvr", pos);
+			return;
 		}
 
 		if (
@@ -848,11 +1087,12 @@ export class KickEngine {
 			this.mode === "dvr" &&
 			this.isLive &&
 			!this.video.paused &&
-			this.userRate >= 1 &&
+			(this.userRate >= 1 || this.recordingStalled) &&
 			this.recordingEnd !== null &&
-			pos > this.recordingEnd - DVR_CATCHUP_MARGIN_MS
+			pos > this.recordingEnd - DVR_CATCHUP_MARGIN_MS &&
+			this.shouldReturnToLive(pos)
 		) {
-			this.load("live", pos);
+			this.load("live", this.wantsLive ? null : pos);
 			return;
 		}
 

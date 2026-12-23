@@ -58,6 +58,9 @@ export class FakeHls {
 		MEDIA_ERROR: "mediaError",
 		NETWORK_ERROR: "networkError",
 	};
+	static readonly ErrorDetails = {
+		MEDIA_SOURCE_REQUIRES_RESET: "mediaSourceRequiresReset",
+	};
 	static readonly DefaultConfig = { loader: FakeLoader };
 	static readonly isSupported = () => true;
 
@@ -72,11 +75,15 @@ export class FakeHls {
 	url = "";
 	levels: { height: number; frameRate: number }[] = [];
 	loadLevel = -1;
-	latestLevelDetails: { fragments: FakeFragment[] } | null = null;
+	latestLevelDetails: { fragments: FakeFragment[]; live: boolean } | null =
+		null;
 	liveSyncPosition: number | null = null;
 	readonly startLoad = vi.fn();
-	readonly recoverMediaError = vi.fn();
-	readonly destroy = vi.fn();
+	readonly recoverMediaError = vi.fn(() => this.emptyMedia());
+	readonly destroy = vi.fn(() => {
+		this.emptyMedia();
+		this.media = null;
+	});
 	private media: HTMLVideoElement | null = null;
 	private playingLevel = -1;
 	private readonly handlers = new Map<string, Handler[]>();
@@ -97,6 +104,12 @@ export class FakeHls {
 
 	attachMedia(media: HTMLVideoElement): void {
 		this.media = media;
+		this.emptyMedia();
+	}
+
+	/** Browsers forget everything about the previous source. */
+	private emptyMedia(): void {
+		this.media?.dispatchEvent(new Event("emptied"));
 	}
 
 	get currentLevel(): number {
@@ -140,13 +153,22 @@ export class FakeHls {
 				parsed = response.data;
 			},
 		});
-		const fragments = parseSegments(parsed).map((s) => ({
-			start: s.start,
+		const segments = parseSegments(parsed);
+		// Like hls.js, keep the timeline of the previous playlist when this one updates it.
+		const previous = this.latestLevelDetails?.fragments[0];
+		const date = segments[0]?.date;
+		const start =
+			previous?.programDateTime != null && date != null
+				? previous.start + (date - previous.programDateTime) / 1000
+				: 0;
+		const fragments = segments.map((s) => ({
+			start: start + s.start,
 			duration: s.duration,
 			programDateTime: s.date,
 		}));
-		this.latestLevelDetails = { fragments };
-		this.emit(FakeHls.Events.LEVEL_LOADED, { details: { fragments } });
+		const details = { fragments, live: !parsed.includes("#EXT-X-ENDLIST") };
+		this.latestLevelDetails = details;
+		this.emit(FakeHls.Events.LEVEL_LOADED, { details });
 		return parsed;
 	}
 
@@ -156,6 +178,16 @@ export class FakeHls {
 			type,
 			details,
 			response: { code },
+		});
+	}
+
+	/** A decode error, which hls.js recovers from by itself before telling anyone. */
+	resetMedia(): void {
+		this.emptyMedia();
+		this.emit(FakeHls.Events.ERROR, {
+			fatal: false,
+			type: FakeHls.ErrorTypes.MEDIA_ERROR,
+			details: FakeHls.ErrorDetails.MEDIA_SOURCE_REQUIRES_RESET,
 		});
 	}
 }
