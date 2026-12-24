@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { FakeHls } from "../../test/fake-hls";
 import { createFakeVideo, FakeResizeObserver } from "../../test/fake-video";
-import { resetGmStub, setXhrHandler } from "../../test/gm-stub";
+import { GM_setValue, resetGmStub, setXhrHandler } from "../../test/gm-stub";
 import { KickPlayer } from "./player";
 
 vi.mock("hls.js", async () => ({
@@ -244,7 +244,7 @@ describe("when the streamer restarts", () => {
 	}
 
 	/** Watching the old stream, an hour in. */
-	beforeEach(async () => {
+	async function watchOldStream(): Promise<void> {
 		player.destroy();
 		FakeHls.instances = [];
 		recordings.mockClear();
@@ -255,7 +255,9 @@ describe("when the streamer restarts", () => {
 		await vi.advanceTimersByTimeAsync(250);
 		expect(duration()).toBeGreaterThan(3590);
 		expect(recordings).toHaveBeenCalledTimes(1);
-	});
+	}
+
+	beforeEach(watchOldStream);
 
 	it("isn't interrupted again once a retry has found the new stream", async () => {
 		serveStream(2, 4, 1);
@@ -339,8 +341,10 @@ describe("when the streamer restarts", () => {
 	});
 
 	it("goes on for a viewer whose background tab the browser had paused", async () => {
+		// They only do that to a video that never had its sound on.
+		GM_setValue("kick-player:muted", true);
+		await watchOldStream();
 		const hidden = vi.spyOn(document, "hidden", "get").mockReturnValue(true);
-		video.muted = true;
 		video.pause();
 		serveStream(2, 4);
 		await reconnect();

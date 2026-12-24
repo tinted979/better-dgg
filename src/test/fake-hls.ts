@@ -81,6 +81,8 @@ export class FakeHls {
 	latestLevelDetails: { fragments: FakeFragment[]; live: boolean } | null =
 		null;
 	liveSyncPosition: number | null = null;
+	/** How many seconds `playingDate` is off, as with a segment that wasn't finished when it loaded. */
+	playingDateError = 0;
 	readonly startLoad = vi.fn();
 	readonly stopLoad = vi.fn();
 	readonly recoverMediaError = vi.fn(() => this.emptyMedia());
@@ -137,7 +139,7 @@ export class FakeHls {
 	get playingDate(): Date | null {
 		const first = this.latestLevelDetails?.fragments[0];
 		if (!this.media || first?.programDateTime == null) return null;
-		const offset = this.media.currentTime - first.start;
+		const offset = this.media.currentTime - first.start + this.playingDateError;
 		return new Date(first.programDateTime + offset * 1000);
 	}
 
@@ -186,6 +188,11 @@ export class FakeHls {
 			details,
 			response: { code },
 		});
+	}
+
+	/** The longest hls.js waits before it requests a segment again. */
+	get maxSegmentRetryDelay(): number | undefined {
+		return this.config.fragLoadPolicy?.default.errorRetry?.maxRetryDelayMs;
 	}
 
 	/** Whether hls.js would request a segment again after `count` failures, the last with `code`. */
