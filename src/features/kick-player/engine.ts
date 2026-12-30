@@ -37,8 +37,16 @@ export const AUTO = "auto";
  */
 const LIVE_TARGET_INITIAL_S = 2;
 const LIVE_TARGET_MIN_S = 1;
-/** Far enough that a slow feed never ends up below its own delivery delay. */
+/**
+ * Far enough that a slow feed never ends up below its own delivery delay. Where the feed itself is
+ * late, the limit is FEED_DELAY_ROOM_S more than that: Kick lists some channels' segments 20 s
+ * after their dates, and a target ahead of everything there is to play can't be caught up with.
+ */
 const LIVE_TARGET_MAX_S = 10;
+const FEED_DELAY_ROOM_S = 6;
+/** Long enough to span the gaps of an upload that arrives in bursts, which look late just before one. */
+const FEED_DELAY_WINDOW_MS = 20_000;
+const FEED_DELAY_MAX_GAP_MS = 30_000;
 /** Long enough to span a few segment boundaries, where delivery pauses. */
 const DELAY_WINDOW_MS = 15_000;
 /** Longer than the 1s that browsers slow timers down to in background tabs. */
@@ -54,6 +62,12 @@ const SAFETY_STEP_S = 0.25;
 const SAFETY_RELAX_MS = 120_000;
 /** Stop speeding up if the buffer gets this thin, whatever the target says. */
 const BUFFER_FLOOR_S = 0.3;
+/** With less than this buffered, playback has run dry. */
+const BUFFER_DRY_S = 0.1;
+/** Playing this long in between makes it another time. */
+const DRY_APART_MS = 3_000;
+/** A target this far behind playback is left over from before a jump ahead. */
+const TARGET_STALE_S = 2;
 /** Playback within this many seconds of the target counts as live. */
 const AT_LIVE_SLACK_S = 1.5;
 /**
@@ -72,6 +86,27 @@ const SLOW_DOWN_RATE = 0.97;
 const CORRECTION_COOLDOWN_MS = 5_000;
 /** Further than this behind the target with enough buffered, jump instead of speeding up. */
 const JUMP_THRESHOLD_S = 4;
+/**
+ * Playing this close to the target is following live, whatever came before: from here the gap usually
+ * closes without a jump. Otherwise a moment's pause would make every later interruption add to the
+ * delay.
+ */
+const REFOLLOW_S = JUMP_THRESHOLD_S;
+/**
+ * Following live, skip finished segments when more than this many seconds of them, and more than two,
+ * aren't loaded. A connection that's only just fast enough would take minutes to load them all, and
+ * catching up needs them buffered. If playback has run dry, less is enough (see `skipMissing`).
+ */
+const SKIP_MISSING_S = 8;
+/** Go on in the segment that plays this far before the end of what's finished, so it loads at full speed. */
+const SKIP_TO_S = 2;
+/**
+ * And this far into it: whole segments get loaded, but hls.js only drops a request that hangs once the
+ * position is more than 0.25 s past its segment.
+ */
+const SKIP_INTO_S = 0.3;
+/** Give the connection this long to get going again before skipping more. */
+const SKIP_COOLDOWN_MS = 20_000;
 /**
  * Kick's live playlist lists about the last 30 seconds. The recording has everything, but it grows
  * in steps: its end is anywhere from 2 to 40 seconds behind live. So a position that has just left
@@ -118,20 +153,29 @@ const NETWORK_RETRY_MAX_MS = 15_000;
  * (status 0). hls.js takes those for blocked by the browser and skips the segment, but here the
  * connection was lost, often for less time than the buffer lasts.
  */
-const RECORDING_LOAD_POLICY: LoadPolicy = {
+const segmentLoadPolicy = (
+	maxNumRetry: number,
+	maxRetryDelayMs: number,
+): LoadPolicy => ({
 	default: {
 		maxTimeToFirstByteMs: 10_000,
 		maxLoadTimeMs: 120_000,
 		timeoutRetry: { maxNumRetry: 4, retryDelayMs: 0, maxRetryDelayMs: 0 },
 		errorRetry: {
-			maxNumRetry: 6,
+			maxNumRetry,
 			retryDelayMs: 1000,
-			maxRetryDelayMs: 8000,
-			shouldRetry: (config, count, _isTimeout, response, retry) =>
-				retry || (response?.code === 0 && count < (config?.maxNumRetry ?? 0)),
+			maxRetryDelayMs,
+			shouldRetry: (_config, count, _isTimeout, response, retry) =>
+				retry || (response?.code === 0 && count < maxNumRetry),
 		},
 	},
-};
+});
+const RECORDING_LOAD_POLICY = segmentLoadPolicy(6, 8000);
+/**
+ * The live feed can't wait that long: the delay doubles with every failure so far, in any quality,
+ * and seeking doesn't cut it short. More tries make up for it.
+ */
+const LIVE_LOAD_POLICY = segmentLoadPolicy(15, 2000);
 /**
  * hls.js skips a segment that keeps failing. That's right for a single broken one, but this many in
  * a row mean that the connection is gone.
@@ -144,6 +188,12 @@ const SKIPS_BEFORE_RETRY = 2;
 const FEED_CHECK_MS = 10_000;
 /** Tell the viewer once this many retries in a row have failed. */
 const RETRIES_BEFORE_NOTICE = 3;
+/**
+ * After hls.js has given up the chosen quality over an error, go back to it at most this often. Four
+ * times less often whenever that didn't last, because trying one that hangs freezes the picture.
+ */
+const LEVEL_RETRY_MS = 60_000;
+const LEVEL_RETRY_MAX_MS = 1_800_000;
 /** Give up when decoding fails more often than this within the window. */
 const MAX_MEDIA_RECOVERIES = 2;
 const MEDIA_RECOVERY_WINDOW_MS = 60_000;
@@ -175,6 +225,12 @@ async function isOnAir(url: string): Promise<boolean> {
 	const playlist = await gmGetText(new URL(variant, url).href);
 	return !isEnded(playlist) && parseSegments(playlist).length > 0;
 }
+
+/**
+ * Videos that have played with sound. Chrome pauses muted ones in background tabs, but none of these
+ * any more, so whoever pauses one there is the viewer, with a media key for example.
+ */
+const heard = new WeakSet<HTMLVideoElement>();
 
 export class KickEngine {
 	mode: Mode = "live";
@@ -211,11 +267,23 @@ export class KickEngine {
 	/** Resuming before this time (ms) goes back to following live (see BRIEF_PAUSE_MS). */
 	private refollowUntil = 0;
 	private liveTarget = LIVE_TARGET_INITIAL_S;
+	/** Server-clock ms where the live feed's newest finished segment ends, by the feed's own dates. */
+	private feedEnd: number | null = null;
+	/** Seconds from then until the playlist that listed it, over the recent window. */
+	private readonly feedDelay = new MaxWindow(
+		FEED_DELAY_WINDOW_MS,
+		FEED_DELAY_MAX_GAP_MS,
+	);
+	/** When segments that hadn't loaded were last skipped (see `skipMissing`). */
+	private skippedAt = 0;
 	/** Seconds between the server clock and the newest buffered frame, over the recent window. */
 	private readonly deliveryDelay = new MaxWindow(
 		DELAY_WINDOW_MS,
 		DELAY_MAX_GAP_MS,
 	);
+	/** When playback was last dry, and whether it had been shortly before that time as well. */
+	private dryAt = 0;
+	private dryAgain = false;
 	private safety = SAFETY_MIN_S;
 	private lastStallAt = 0;
 	/** Current latency correction: speeding up (1), slowing down (-1) or none (0). */
@@ -229,6 +297,8 @@ export class KickEngine {
 	private skipped = 0;
 	/** Server-clock ms last playing or asked for: stands in for the position until a frame is shown. */
 	private resumeDate: number | null = null;
+	/** Paused by the browser because the tab is in the background and the video muted. */
+	private pausedByBrowser = false;
 	/**
 	 * `pausedByViewer` as of the last tick, pause or play. Re-attaching or removing the source pauses
 	 * the video without an event.
@@ -255,6 +325,11 @@ export class KickEngine {
 	private mediaRecoveries: number[] = [];
 	/** When hls.js last recovered from one by itself. */
 	private lastResetAt = 0;
+	/** The chosen quality kept failing to decode, so hls.js picks. */
+	private levelBroken = false;
+	/** When the quality was last taken back from hls.js (see `keepLevel`). */
+	private levelKeptAt = 0;
+	private levelWait = LEVEL_RETRY_MS;
 	private readonly resizeObserver: ResizeObserver;
 	private resizeTimer = 0;
 	private readonly timer: number;
@@ -269,6 +344,7 @@ export class KickEngine {
 		this.video.addEventListener("waiting", this.onWaiting);
 		this.video.addEventListener("pause", this.onPause);
 		this.video.addEventListener("play", this.onPlay);
+		document.addEventListener("visibilitychange", this.onVisibilityChange);
 		this.resizeObserver = new ResizeObserver(() => {
 			window.clearTimeout(this.resizeTimer);
 			this.resizeTimer = window.setTimeout(
@@ -292,6 +368,7 @@ export class KickEngine {
 		this.video.removeEventListener("waiting", this.onWaiting);
 		this.video.removeEventListener("pause", this.onPause);
 		this.video.removeEventListener("play", this.onPlay);
+		document.removeEventListener("visibilitychange", this.onVisibilityChange);
 		this.destroyHls();
 	}
 
@@ -478,7 +555,10 @@ export class KickEngine {
 				const target = this.lowLatency
 					? timeForDate(this.segments(), this.liveTargetDate())
 					: this.hls.liveSyncPosition;
-				if (target != null) this.video.currentTime = target;
+				// Closer to live than the target already: going back would only add to the delay.
+				const closer =
+					this.lowLatency && this.video.currentTime > (target ?? 0);
+				if (target != null && !closer) this.video.currentTime = target;
 			}
 		} else {
 			this.load("live", null);
@@ -542,7 +622,8 @@ export class KickEngine {
 		this.qualityPref = pref;
 		this.liveAutoCap = null;
 		this.capHold = STALL_CAP_HOLD_MS;
-		this.lastResetAt = 0;
+		this.lastResetAt = this.levelKeptAt = 0;
+		this.levelBroken = false;
 		this.applyQuality();
 		this.opts.onChange();
 	}
@@ -578,6 +659,8 @@ export class KickEngine {
 		this.stalls = [];
 		// A new session can be served from elsewhere: measure its delivery afresh.
 		this.deliveryDelay.clear();
+		this.liveTarget = Math.min(LIVE_TARGET_MAX_S, this.liveTarget);
+		this.levelBroken = false;
 		this.correcting = 0;
 		this.video.preservesPitch = true;
 		// Attaching a source resets the speed to the default one.
@@ -597,7 +680,8 @@ export class KickEngine {
 			enableWebVTT: false,
 			enableIMSC1: false,
 			enableCEA708Captions: false,
-			...(mode === "dvr" && { fragLoadPolicy: RECORDING_LOAD_POLICY }),
+			fragLoadPolicy:
+				mode === "live" ? LIVE_LOAD_POLICY : RECORDING_LOAD_POLICY,
 		});
 		this.hls = hls;
 		hls.on(Hls.Events.MANIFEST_PARSED, () => {
@@ -614,6 +698,7 @@ export class KickEngine {
 			this.error = null;
 			this.awaitingStart = false;
 			this.skipped = 0;
+			this.keepLevel(hls);
 		});
 		hls.on(Hls.Events.ERROR, (_e, data) => this.onError(hls, data));
 		hls.loadSource(url);
@@ -625,7 +710,8 @@ export class KickEngine {
 	/** Plays the recording because there's no live feed, for as long as that lasts. */
 	private replaceLive(date: number | null): void {
 		// Pausing before the first live playlist has arrived doesn't end following.
-		const following = this.followLive && !this.pausedByViewer;
+		const following =
+			this.followLive && (!this.pausedByViewer || this.pausedByBrowser);
 		this.load("dvr", date);
 		this.wantsLive = following;
 	}
@@ -659,6 +745,7 @@ export class KickEngine {
 		// Low latency needs the server clock to place the start position.
 		if (live && serverTimeOf(text) !== null && this.clock.synced)
 			this.lowLatency = true;
+		if (live) this.measureFeed(text);
 
 		let startDate: number | null = null;
 		if (this.awaitingStart) {
@@ -676,6 +763,13 @@ export class KickEngine {
 			startDate,
 			clampEnd: !live || complete,
 		});
+	}
+
+	private measureFeed(text: string): void {
+		const newest = parseSegments(text).at(-1);
+		if (newest?.date == null) return;
+		this.feedEnd = newest.date + newest.duration * 1000;
+		this.feedDelay.push(Date.now(), (this.clock.now() - this.feedEnd) / 1000);
 	}
 
 	/** Where to start on the live feed: at the requested date if it's safe, else as near as possible. */
@@ -793,7 +887,8 @@ export class KickEngine {
 		this.setCorrection(0);
 		// hls.js picks the quality itself from here on. Leave it at that if the chosen one keeps failing.
 		const now = Date.now();
-		if (now - this.lastResetAt > MEDIA_RECOVERY_WINDOW_MS) this.applyQuality();
+		this.levelBroken = now - this.lastResetAt <= MEDIA_RECOVERY_WINDOW_MS;
+		if (!this.levelBroken) this.applyQuality();
 		this.lastResetAt = now;
 	}
 
@@ -923,6 +1018,34 @@ export class KickEngine {
 		if (index >= 0 && hls.currentLevel !== index) this.switchLevel(hls, index);
 	}
 
+	/**
+	 * After a single segment that fails, hls.js picks the quality itself from there on. On the live
+	 * feed that ends at the lowest one (see `applyQuality`), with whole segments to wait for. Takes
+	 * the quality back, unless it can't be decoded (see `onMediaReset`).
+	 */
+	private keepLevel(hls: Hls): void {
+		const now = Date.now();
+		if (
+			this.mode !== "live" ||
+			!hls.autoLevelEnabled ||
+			this.levelBroken ||
+			now - this.levelKeptAt < this.levelWait
+		)
+			return;
+		const index =
+			this.qualityPref === AUTO
+				? this.liveAutoLevel(hls)
+				: pickQuality(this.qualities(), this.qualityPref);
+		if (index < 0) return;
+		this.levelWait =
+			now - this.levelKeptAt < 2 * this.levelWait
+				? Math.min(4 * this.levelWait, LEVEL_RETRY_MAX_MS)
+				: LEVEL_RETRY_MS;
+		this.levelKeptAt = now;
+		// Unlike currentLevel, this plays out what's buffered.
+		hls.loadLevel = index;
+	}
+
 	/** Changes the quality at once, which drops what's buffered. */
 	private switchLevel(hls: Hls, index: number): void {
 		if (!this.leaveLiveIfExpiring()) hls.currentLevel = index;
@@ -981,7 +1104,7 @@ export class KickEngine {
 		if (this.lowLatency && this.safety < SAFETY_MAX_S) {
 			this.safety = Math.min(SAFETY_MAX_S, this.safety + SAFETY_STEP_S);
 			this.liveTarget = Math.min(
-				LIVE_TARGET_MAX_S,
+				this.liveTargetMax,
 				this.liveTarget + SAFETY_STEP_S,
 			);
 			this.lastStallAt = now;
@@ -995,7 +1118,7 @@ export class KickEngine {
 		if (
 			again &&
 			this.userRate > 1 &&
-			(this.latency() ?? Infinity) <= LIVE_TARGET_MAX_S
+			(this.latency() ?? Infinity) <= this.liveTargetMax
 		) {
 			this.setRate(1);
 			this.followLive = true;
@@ -1024,20 +1147,41 @@ export class KickEngine {
 		// (Ignore the pauses that swapping sources and reaching the end cause.)
 		if (!this.hls || !this.pausedByViewer) return;
 		this.wasPaused = true;
-		// Browsers pause muted videos in background tabs by themselves.
-		this.keepPaused = !(document.hidden && this.video.muted);
+		// Browsers pause muted videos in background tabs by themselves, except in picture-in-picture.
+		this.pausedByBrowser =
+			document.hidden &&
+			this.video.muted &&
+			!heard.has(this.video) &&
+			document.pictureInPictureElement !== this.video;
+		this.keepPaused = !this.pausedByBrowser;
+		if (this.pausedByBrowser) return;
 		if (this.followLive || this.wantsLive)
 			this.refollowUntil = Date.now() + BRIEF_PAUSE_MS;
 		this.followLive = this.wantsLive = false;
 	};
 
 	private readonly onPlay = (): void => {
-		this.wasPaused = this.keepPaused = false;
+		const following = this.followLive;
+		this.wasPaused = this.keepPaused = this.pausedByBrowser = false;
 		if (Date.now() < this.refollowUntil) {
 			if (this.mode === "live") this.followLive = true;
 			else this.wantsLive = true;
 		}
 		this.refollowUntil = 0;
+		// Viewers stop following when they pause. So it was the browser, or autoplay wasn't allowed.
+		if (
+			this.mode === "live" &&
+			following &&
+			(this.behindLive() ?? 0) > JUMP_THRESHOLD_S
+		)
+			this.goLive();
+	};
+
+	/** Browsers resume the source that they paused, but it may have been replaced in the meantime. */
+	private readonly onVisibilityChange = (): void => {
+		if (document.hidden || !this.pausedByBrowser) return;
+		this.pausedByBrowser = false;
+		if (this.video.paused) this.play();
 	};
 
 	// ── helpers ─────────────────────────────────────────────────────────────
@@ -1051,6 +1195,13 @@ export class KickEngine {
 	private get pausedByViewer(): boolean {
 		if (!this.hls) return this.wasPaused;
 		return this.video.paused && (!this.video.ended || this.wasPaused);
+	}
+
+	private get liveTargetMax(): number {
+		return Math.max(
+			LIVE_TARGET_MAX_S,
+			(this.feedDelay.max() ?? 0) + FEED_DELAY_ROOM_S,
+		);
 	}
 
 	private liveTargetDate(): number {
@@ -1068,6 +1219,20 @@ export class KickEngine {
 	/** Server-clock ms on screen. Unknown until a frame is shown: hls.js would report the playlist's start. */
 	private positionDate(): number | null {
 		if (this.video.readyState < HTMLMediaElement.HAVE_CURRENT_DATA) return null;
+		if (this.mode === "live") {
+			// Counted from the last finished segment: hls.js guesses the dates of the others, seconds off
+			// where segments differ in length, and `playingDate` keeps the guess once they're finished.
+			const time = this.video.currentTime;
+			const segments = this.segments();
+			const last = segments.at(-1);
+			const end = this.feedEnd ?? Infinity;
+			const from = segments
+				.filter((s) => s.start <= time && (s.date ?? Infinity) < end - 1)
+				.at(-1);
+			// (Just after a quality change, the playlist may not go as far as what's buffered.)
+			if (from?.date != null && last && time < last.start + last.duration)
+				return Math.trunc(from.date + (time - from.start) * 1000);
+		}
 		return this.hls?.playingDate?.getTime() ?? null;
 	}
 
@@ -1175,21 +1340,81 @@ export class KickEngine {
 			this.lastStallAt = now;
 		}
 		// Off the live position, the buffer ahead may end at a gap rather than at the newest frame.
-		// Mid-seek, the buffer around the new position isn't known yet.
+		// Mid-seek, the buffer around the new position isn't known yet. And hls.js can get the date wrong
+		// for a moment when the quality changes: no frame is from the future.
 		if (
 			!this.followLive ||
 			!this.lowLatency ||
 			latency === null ||
+			latency < 0 ||
 			this.video.seeking
 		)
 			return;
-		this.deliveryDelay.push(now, latency - this.bufferAhead());
-		const worst = this.deliveryDelay.max();
-		if (worst === null || !this.deliveryDelay.full(now)) return;
-		this.liveTarget = Math.min(
-			LIVE_TARGET_MAX_S,
-			Math.max(LIVE_TARGET_MIN_S, worst + this.safety),
-		);
+		// Once playback has run dry, the gap to the newest frame tells how long it's been, not how late
+		// frames arrive. If it keeps happening, that's what to hold to play through the next time.
+		const ahead = this.bufferAhead();
+		const dry = ahead < BUFFER_DRY_S;
+		if (dry) {
+			const since = now - this.dryAt;
+			if (since > DRY_APART_MS) this.dryAgain = since < DELAY_WINDOW_MS;
+			this.dryAt = now;
+		}
+		if (dry && !this.dryAgain) return;
+		this.deliveryDelay.push(now, latency - ahead);
+		const needed = (this.deliveryDelay.max() ?? 0) + this.safety;
+		if (dry || this.deliveryDelay.full(now))
+			this.liveTarget = Math.min(
+				this.liveTargetMax,
+				Math.max(LIVE_TARGET_MIN_S, needed),
+			);
+		// Frames can't be later than what was playing then, so playback has jumped ahead since. Kept, the
+		// target would make a position well behind this one count as live.
+		if (Math.max(this.liveTarget, needed) > latency + TARGET_STALE_S) {
+			this.deliveryDelay.clear();
+			this.liveTarget = Math.min(
+				this.liveTarget,
+				Math.max(LIVE_TARGET_INITIAL_S, latency),
+			);
+		}
+	}
+
+	/** Following live, with more missing than can be caught up on soon: goes on where it's worth loading. */
+	private skipMissing(now: number): boolean {
+		if (
+			this.feedEnd === null ||
+			this.positionDate() === null ||
+			this.playlistEnded ||
+			now - this.skippedAt < SKIP_COOLDOWN_MS
+		)
+			return false;
+		// On the player's timeline, which closes up where the dates have a gap.
+		const segments = this.segments();
+		const end = timeForDate(segments, this.feedEnd - 1);
+		if (end === null) return false;
+		const duration = Math.max(...segments.map((s) => s.duration));
+		const ahead = this.bufferAhead();
+		const missing = end - this.video.currentTime - ahead;
+		// Run dry, it may be a single request that hangs. Going on past its segment drops it, so what's
+		// missing has to reach well beyond that one.
+		const limit =
+			ahead < BUFFER_DRY_S
+				? duration + SKIP_TO_S + 0.5
+				: Math.max(SKIP_MISSING_S, 2 * duration);
+		if (missing <= limit) return false;
+		log.debug(`kick player: skipping ${missing.toFixed(1)}s that didn't load`);
+		// Both ends are a moment early, which mustn't pick the segment before.
+		const startAt = (time: number) =>
+			segments.find((s) => s.start + s.duration > time + 0.1)?.start ?? time;
+		// While a segment loads, hls.js may still take it to be as long as the one before it.
+		const target =
+			Math.max(
+				startAt(end - SKIP_TO_S),
+				startAt(this.video.currentTime + ahead) + duration,
+			) + SKIP_INTO_S;
+		this.skippedAt = now;
+		this.deliveryDelay.clear();
+		this.video.currentTime = target;
+		return true;
 	}
 
 	/** Holds the live latency at its target by nudging the speed, or jumping when far off. */
@@ -1224,6 +1449,8 @@ export class KickEngine {
 			}
 			return;
 		}
+		if ((this.behindLive() ?? Infinity) <= REFOLLOW_S) this.followLive = true;
+		if (this.followLive && this.skipMissing(now)) return;
 		if (!this.followLive || !this.lowLatency || latency === null) {
 			this.setCorrection(0);
 			return;
@@ -1265,7 +1492,11 @@ export class KickEngine {
 	private tick(): void {
 		if (!this.hls) return;
 		const pos = this.positionDate();
-		if (pos !== null) this.resumeDate = pos;
+		if (pos !== null) {
+			this.resumeDate = pos;
+			const { paused, muted, volume } = this.video;
+			if (!paused && !muted && volume > 0) heard.add(this.video);
+		}
 		this.wasPaused = this.pausedByViewer;
 		if (!this.video.seeking) this.bufferedSeek = null;
 		const now = Date.now();
@@ -1277,7 +1508,13 @@ export class KickEngine {
 		if (this.awaitingFeed) {
 			this.feedCheckAt ||= now + FEED_CHECK_MS;
 			if (now >= this.feedCheckAt) void this.findFeed();
-		} else if (pos !== null && settled && this.shouldLeaveLive(pos, now)) {
+		} else if (
+			pos !== null &&
+			settled &&
+			// Resuming goes to live (see `onPlay`).
+			!(this.followLive && this.video.paused && !this.keepPaused) &&
+			this.shouldLeaveLive(pos, now)
+		) {
 			// Someone following live only gets here when the connection hung or the computer slept.
 			if (this.followLive && this.userRate >= 1 && !this.video.paused)
 				this.goLive();

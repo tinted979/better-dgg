@@ -23,11 +23,11 @@ function segment(date: number, duration: number): string {
 	return `#EXT-X-PROGRAM-DATE-TIME:${new Date(date).toISOString()}\n#EXTINF:${duration},\nhttps://cdn.example/${date}.ts`;
 }
 
-/** Finished 4s segments up to now, then one still being produced. */
-function livePlaylist({ serverTime = true } = {}): string {
+/** Finished 4s segments up to now, then one still being produced. Their dates are `late` seconds old. */
+function livePlaylist({ serverTime = true, late = 0 } = {}): string {
 	const now = Date.now();
 	const segments = Array.from({ length: LIVE_WINDOW_S / 4 }, (_, i) =>
-		segment(now - LIVE_WINDOW_S * 1000 + i * 4000, 4),
+		segment(now - (LIVE_WINDOW_S + late) * 1000 + i * 4000, 4),
 	);
 	return [
 		"#EXTM3U",
@@ -94,11 +94,11 @@ function startsBehind(playlist: string): number | null {
 }
 
 /** `run()` on the live feed, with hls.js refreshing the playlist. */
-async function runLive(ms: number): Promise<void> {
+async function runLive(ms: number, late = 0): Promise<void> {
 	const hls = FakeHls.last;
 	for (let t = 0; t < ms && hls === FakeHls.last; t += 2000) {
 		await run(2000);
-		if (hls === FakeHls.last) hls.loadPlaylist(livePlaylist());
+		if (hls === FakeHls.last) hls.loadPlaylist(livePlaylist({ late }));
 	}
 }
 
@@ -362,6 +362,16 @@ describe("network errors", () => {
 			expect(video.paused).toBe(action === "pause");
 		},
 	);
+});
+
+it("asks for segments of the live feed again when the connection was lost", () => {
+	create();
+	expect(FakeHls.last.retriesSegment(0)).toBe(true);
+	expect(FakeHls.last.retriesSegment(404)).toBe(false);
+	// Every couple of seconds, for about half a minute.
+	expect(FakeHls.last.maxSegmentRetryDelay).toBeLessThanOrEqual(2000);
+	expect(FakeHls.last.retriesSegment(0, 12)).toBe(true);
+	expect(FakeHls.last.retriesSegment(0, 20)).toBe(false);
 });
 
 describe("segments of the recording that fail", () => {
@@ -877,6 +887,19 @@ describe("a viewer who pauses right away", () => {
 		expect(video.paused).toBe(true);
 	});
 
+	it("finds the first frame again later", async () => {
+		create();
+		engine.setRecording(RECORDING);
+		video.pause();
+		playLive();
+		await runLive(60_000);
+		expect(engine.mode).toBe("dvr");
+		playRecording(62, 10);
+		engine.play();
+		await run(1000);
+		expect(engine.latency()).toBeCloseTo(62, 0);
+	});
+
 	it.each([500, 1500])(
 		"isn't overruled after %i ms, before anything has loaded",
 		async (ms) => {
@@ -941,6 +964,16 @@ describe("following live", () => {
 		await hang();
 		engine.setQuality("480p60");
 		expect(engine.mode).toBe("live");
+	});
+
+	it("doesn't start a video that the browser wouldn't play when the feed returns", () => {
+		create();
+		engine.setRecording(RECORDING);
+		playLive();
+		state.paused = true;
+		engine.setLive(false);
+		engine.setLive(true);
+		expect(video.paused).toBe(true);
 	});
 
 	it("doesn't start a video that the browser wouldn't play", async () => {
@@ -1016,6 +1049,93 @@ describe("following live", () => {
 		expect(engine.behindLive()).toBeCloseTo(15, 0);
 	});
 
+	it.each([
+		[
+			"a moment's pause",
+			async () => {
+				video.pause();
+				await run(2000);
+				engine.play();
+			},
+		],
+		[
+			"a moment of slow motion",
+			async () => {
+				engine.setRate(0.5);
+				await run(4000);
+				engine.setRate(1);
+			},
+		],
+	])("goes on after %s", async (_, act) => {
+		create();
+		playLive();
+		await run(2000);
+		await act();
+		await run(1000);
+		// The gap closes without a jump.
+		expect(engine.behindLive()).toBeCloseTo(2, 0);
+		expect(video.playbackRate).toBeGreaterThan(1);
+		// Fall behind: only a player that follows live makes up for it.
+		state.currentTime -= 15;
+		await run(1000);
+		expect(engine.behindLive()).toBeLessThan(1);
+	});
+
+	it("leaves slow motion where it is after a double click", async () => {
+		create();
+		playLive();
+		await run(2000);
+		engine.setRate(0.5);
+		engine.goLive();
+		state.currentTime -= 10;
+		video.pause();
+		await run(250);
+		engine.play();
+		await run(1000);
+		expect(engine.behindLive()).toBeGreaterThan(10);
+	});
+
+	it("isn't started again by a date that hls.js got wrong", async () => {
+		create();
+		playLive();
+		await runLive(2000);
+		video.pause();
+		await runLive(6000);
+		engine.play();
+		await runLive(4000);
+		// As if the frame on screen were newer than it is.
+		FakeHls.last.playingDateError = 3;
+		await runLive(2000);
+		FakeHls.last.playingDateError = 0;
+		await runLive(4000);
+		expect(engine.behindLive()).toBeCloseTo(6, 0);
+	});
+
+	it("stops after a pause of a few seconds", async () => {
+		create();
+		playLive();
+		await run(2000);
+		video.pause();
+		await run(5000);
+		engine.play();
+		await run(10_000);
+		expect(engine.behindLive()).toBeCloseTo(5, 0);
+	});
+
+	it("goes to live when a video that the browser wouldn't play is started", async () => {
+		create();
+		engine.setRecording(RECORDING);
+		playLive();
+		state.paused = true;
+		for (let i = 0; i < 30; i++) {
+			await run(2000);
+			FakeHls.last.loadPlaylist(livePlaylist());
+		}
+		expect(engine.mode).toBe("live");
+		engine.play();
+		expect(engine.behindLive()).toBeLessThan(1);
+	});
+
 	it("doesn't resume following when the viewer seeks during a brief pause", async () => {
 		create();
 		playLive();
@@ -1025,6 +1145,333 @@ describe("following live", () => {
 		engine.play();
 		await run(5000);
 		expect(engine.behindLive()).toBeCloseTo(15, 0);
+	});
+});
+
+describe("a muted video that the browser pauses in a background tab", () => {
+	function setHidden(hidden: boolean): void {
+		vi.spyOn(document, "hidden", "get").mockReturnValue(hidden);
+	}
+
+	function show(): void {
+		setHidden(false);
+		document.dispatchEvent(new Event("visibilitychange"));
+	}
+
+	beforeEach(() => {
+		create();
+		engine.setRecording(RECORDING);
+		playLive();
+		video.muted = true;
+		setHidden(true);
+	});
+
+	afterEach(() => {
+		vi.restoreAllMocks();
+		Reflect.deleteProperty(document, "pictureInPictureElement");
+	});
+
+	it.each([5, 20, 90])("is back at live after %i s", async (seconds) => {
+		await runLive(6000);
+		video.pause();
+		await runLive(seconds * 1000);
+		expect(engine.mode).toBe("live");
+		// Browsers resume it themselves.
+		await video.play();
+		show();
+		await run(250);
+		expect(engine.behindLive()).toBeLessThan(1);
+	});
+
+	it("plays again after its source was replaced in the meantime", async () => {
+		await runLive(6000);
+		video.pause();
+		await runLive(20_000);
+		FakeHls.last.fail("networkError", "levelLoadError", 403);
+		await vi.advanceTimersByTimeAsync(500);
+		expect(FakeHls.instances).toHaveLength(2);
+		expect(video.paused).toBe(true);
+		playLive();
+		show();
+		expect(video.paused).toBe(false);
+		expect(engine.behindLive()).toBeLessThan(1);
+	});
+
+	it("returns to live from the recording once there's a live feed again", async () => {
+		await runLive(6000);
+		video.pause();
+		engine.setLive(false);
+		expect(engine.mode).toBe("dvr");
+		engine.setLive(true);
+		expect(engine.mode).toBe("live");
+		expect(video.paused).toBe(false);
+	});
+
+	it("isn't watched any more once the player is gone", () => {
+		const remove = vi.spyOn(document, "removeEventListener");
+		engine.destroy();
+		expect(remove).toHaveBeenCalledWith(
+			"visibilitychange",
+			expect.any(Function),
+		);
+	});
+
+	it("isn't started over if it has ended since", async () => {
+		await runLive(6000);
+		video.pause();
+		await video.play();
+		state.paused = state.ended = true;
+		show();
+		expect(video.paused).toBe(true);
+	});
+
+	it("keeps its place if it was behind live before", async () => {
+		await runLive(6000);
+		engine.seekBy(-10);
+		await run(1000);
+		video.pause();
+		await run(5000);
+		await video.play();
+		show();
+		await run(1000);
+		expect(engine.behindLive()).toBeCloseTo(15, 0);
+	});
+
+	it("isn't resumed before the tab is shown again", async () => {
+		await runLive(6000);
+		video.pause();
+		document.dispatchEvent(new Event("visibilitychange"));
+		expect(video.paused).toBe(true);
+	});
+
+	it.each([
+		["before leaving", () => setHidden(false)],
+		[
+			"in picture-in-picture",
+			() =>
+				Object.defineProperty(document, "pictureInPictureElement", {
+					configurable: true,
+					value: video,
+				}),
+		],
+		[
+			"with a media key, with the sound on",
+			() => {
+				video.muted = false;
+			},
+		],
+		[
+			// Chrome doesn't pause a video there any more once it has been heard.
+			"with a media key, after having had the sound on",
+			async () => {
+				video.muted = false;
+				await run(500);
+				video.muted = true;
+			},
+		],
+	])("keeps its place if the viewer paused it %s", async (_, prepare) => {
+		await runLive(6000);
+		await prepare();
+		video.pause();
+		setHidden(true);
+		await runLive(10_000);
+		show();
+		expect(video.paused).toBe(true);
+		await video.play();
+		await run(1000);
+		expect(engine.behindLive()).toBeCloseTo(10, 0);
+	});
+});
+
+describe("segments that don't load", () => {
+	/** Time passes with playlists, but no media, arriving. */
+	async function starve(ms: number, late = 0): Promise<void> {
+		for (let t = 0; t < ms; t += 1000) {
+			await vi.advanceTimersByTimeAsync(1000);
+			FakeHls.last.loadPlaylist(livePlaylist({ late }));
+		}
+	}
+
+	/** Unlike `livePlaylist()`, its segments stay where they are. Their lengths take turns. */
+	function grid(...lengths: number[]): string {
+		const segments: string[] = [];
+		let start = NOW - 60_000;
+		for (let i = 0; ; i++) {
+			const length = lengths[i % lengths.length] ?? 0;
+			const end = start + length * 1000;
+			if (end > Date.now()) break;
+			if (end > Date.now() - LIVE_WINDOW_S * 1000)
+				segments.push(segment(start, length));
+			start = end;
+		}
+		return `#EXTM3U\n#EXT-X-DATERANGE:ID="t",X-SERVER-TIME="${Date.now() / 1000}"\n${segments.join("\n")}`;
+	}
+
+	/** Loads playlists, but no media, until playback skips ahead. Returns the new position. */
+	async function skipFrom(...lengths: number[]): Promise<number> {
+		const before = state.currentTime;
+		for (let t = 0; t < 25_000 && state.currentTime === before; t += 250) {
+			await vi.advanceTimersByTimeAsync(250);
+			FakeHls.last.loadPlaylist(grid(...lengths));
+		}
+		expect(state.currentTime).toBeGreaterThan(before);
+		return state.currentTime;
+	}
+
+	/** Seconds from the frame on screen to the end of the newest finished segment. */
+	const behind = () => engine.latency();
+
+	beforeEach(async () => {
+		create();
+		playLive();
+		await runLive(6000);
+	});
+
+	it("are skipped when that many are missing", async () => {
+		// Something still arrives, but more slowly than it's produced.
+		state.bufferedEnd = state.currentTime + 1;
+		await starve(6000);
+		expect(behind()).toBeCloseTo(8, 0);
+		await starve(4000);
+		expect(behind()).toBeLessThan(6);
+	});
+
+	it("are skipped sooner when playback has run dry", async () => {
+		state.bufferedEnd = state.currentTime;
+		await starve(3000);
+		expect(behind()).toBeCloseTo(5, 0);
+		await starve(3000);
+		expect(behind()).toBeLessThan(5);
+	});
+
+	it.each([
+		[2, 0],
+		[2, 0.01],
+		[2.1, 0],
+		[4, 0],
+	])(
+		"are skipped together with the one that hangs (%s s, sound ends %s s early)",
+		async (length, early) => {
+			await run(4000);
+			FakeHls.last.loadPlaylist(grid(length));
+			const hanging = FakeHls.last.latestLevelDetails?.fragments.at(-1);
+			if (!hanging) throw new Error("no segments");
+			state.currentTime = state.bufferedEnd = hanging.start - early;
+			const skipped = await skipFrom(length);
+			// hls.js holds on to the request until the position is this far past its segment.
+			expect(skipped).toBeGreaterThan(hanging.start + length + 0.25);
+			// Near the start of a segment, because it's loaded from there anyway.
+			const next = FakeHls.last.latestLevelDetails?.fragments.at(-1);
+			expect(skipped - (next?.start ?? 0)).toBeCloseTo(0.3, 1);
+		},
+	);
+
+	it("are skipped together with one that hangs and is shorter than the one before", async () => {
+		await run(4000);
+		let hanging: { start: number; duration: number } | undefined;
+		while (hanging?.duration !== 3) {
+			await vi.advanceTimersByTimeAsync(250);
+			FakeHls.last.loadPlaylist(grid(5, 3, 5));
+			hanging = FakeHls.last.latestLevelDetails?.fragments.at(-1);
+		}
+		state.currentTime = state.bufferedEnd = hanging.start;
+		// hls.js requested it before it was finished, and takes it to be just as long.
+		expect(await skipFrom(5, 3, 5)).toBeGreaterThan(hanging.start + 5 + 0.25);
+	});
+
+	it.each([
+		[2, 6],
+		[6, 10],
+	])(
+		"aren't skipped while loading them is quicker (%s s, %s s missing)",
+		async (length, missing) => {
+			await run(4000);
+			FakeHls.last.loadPlaylist(grid(length));
+			const last = FakeHls.last.latestLevelDetails?.fragments.at(-1);
+			if (!last) throw new Error("no segments");
+			const position = last.start + length - missing - 1;
+			state.currentTime = position;
+			state.bufferedEnd = position + 1;
+			await vi.advanceTimersByTimeAsync(1000);
+			expect(state.currentTime).toBe(position);
+		},
+	);
+
+	it("don't count as delay once they're skipped", async () => {
+		state.bufferedEnd = state.currentTime + 1;
+		// Slowly enough for the delay to be measured.
+		for (let i = 0; i < 22; i++) {
+			state.currentTime += 0.6;
+			state.bufferedEnd += 0.6;
+			await starve(1000);
+		}
+		expect(behind()).toBeLessThan(8);
+		state.bufferedEnd = LIVE_WINDOW_S + (Date.now() - NOW) / 1000;
+		await runLive(2000);
+		// So a pause right after that is one.
+		video.pause();
+		await runLive(8000);
+		engine.play();
+		const latency = engine.latency() ?? 0;
+		await runLive(20_000);
+		expect(engine.latency()).toBeCloseTo(latency, 0);
+	});
+
+	it("don't make playback count as live after they're skipped", async () => {
+		// On a feed that's late itself, where that's further back.
+		const late = 4;
+		state.currentTime -= late;
+		state.bufferedEnd = state.currentTime + 1;
+		await starve(4000, late);
+		state.currentTime = state.bufferedEnd;
+		const position = state.currentTime;
+		await starve(4000, late);
+		expect(state.currentTime).toBeGreaterThan(position);
+		state.bufferedEnd = LIVE_WINDOW_S - late + (Date.now() - NOW) / 1000;
+		await runLive(2000, late);
+		expect(engine.latency()).toBeGreaterThan(9);
+		expect(engine.atLiveEdge()).toBe(false);
+		// It catches up once it's known how late the feed is.
+		await runLive(20_000, late);
+		expect(engine.latency()).toBeLessThan(5);
+	});
+
+	it("aren't skipped over and over", async () => {
+		state.bufferedEnd = state.currentTime;
+		await starve(6000);
+		// Where it went on, a little loads.
+		state.currentTime += 1;
+		state.bufferedEnd = state.currentTime;
+		const position = state.currentTime;
+		await starve(12_000);
+		expect(state.currentTime).toBe(position);
+		await starve(10_000);
+		expect(state.currentTime).toBeGreaterThan(position + 10);
+	});
+
+	it("aren't skipped for a viewer who went back", async () => {
+		engine.seekBy(-10);
+		const position = state.currentTime;
+		state.bufferedEnd = position;
+		await starve(12_000);
+		expect(state.currentTime).toBe(position);
+	});
+
+	it("aren't skipped at the end of the stream", async () => {
+		const position = state.currentTime;
+		state.bufferedEnd = position + 1;
+		await vi.advanceTimersByTimeAsync(12_000);
+		FakeHls.last.loadPlaylist(`${livePlaylist()}\n#EXT-X-ENDLIST`);
+		await vi.advanceTimersByTimeAsync(1000);
+		expect(state.currentTime).toBe(position);
+	});
+
+	it("aren't skipped before the first frame is shown", async () => {
+		state.readyState = 0;
+		state.currentTime = 0;
+		state.bufferedEnd = 0;
+		await starve(12_000);
+		expect(state.currentTime).toBe(0);
 	});
 });
 
@@ -1781,6 +2228,196 @@ describe("latency", () => {
 		playLive(2);
 		expect(engine.latency()).toBeCloseTo(2, 1);
 	});
+
+	it("is made up for as soon as a connection that hung is back", async () => {
+		create();
+		playLive();
+		await runLive(20_000);
+		state.bufferedEnd = state.currentTime;
+		await vi.advanceTimersByTimeAsync(20_000);
+		expect(engine.latency()).toBeCloseTo(22, 0);
+		state.bufferedEnd = LIVE_WINDOW_S + (Date.now() - NOW) / 1000;
+		await run(500);
+		expect(engine.latency()).toBeLessThan(3);
+	});
+
+	/** Nothing arrives for 7 of 13 seconds, then everything. Returns how long playback was dry. */
+	async function drop(): Promise<number> {
+		let dry = 0;
+		for (let t = 0; t < 7000; t += 250) {
+			if (state.currentTime < state.bufferedEnd) state.currentTime += 0.25;
+			else dry += 250;
+			await vi.advanceTimersByTimeAsync(250);
+		}
+		state.bufferedEnd = LIVE_WINDOW_S + (Date.now() - NOW) / 1000;
+		await runLive(6000);
+		return dry;
+	}
+
+	it("grows while the connection keeps dropping, to play through it", async () => {
+		create();
+		playLive();
+		await runLive(20_000);
+		expect(await drop()).toBeGreaterThan(4000);
+		expect(engine.latency()).toBeLessThan(3);
+		expect(await drop()).toBeGreaterThan(4000);
+		expect(engine.latency()).toBeGreaterThan(6);
+		expect(await drop()).toBe(0);
+		await runLive(20_000);
+		expect(engine.latency()).toBeLessThan(3);
+	});
+
+	it("isn't mistaken for live after a slow connection caught up", async () => {
+		create();
+		playLive();
+		// Before the delay has been measured for long enough to aim for it.
+		state.currentTime -= 6;
+		state.bufferedEnd = state.currentTime + 0.5;
+		await runLive(4000);
+		state.bufferedEnd = LIVE_WINDOW_S + (Date.now() - NOW) / 1000;
+		await runLive(14_000);
+		expect(engine.latency()).toBeLessThan(3);
+		video.pause();
+		await runLive(6000);
+		engine.play();
+		await runLive(20_000);
+		expect(engine.latency()).toBeGreaterThan(7);
+	});
+
+	it("is made up for again when the connection is slow twice in a row", async () => {
+		create();
+		playLive();
+		await runLive(8000);
+		for (let i = 0; i < 2; i++) {
+			state.currentTime -= 6;
+			state.bufferedEnd = state.currentTime + 0.5;
+			await runLive(4000);
+			expect(engine.latency()).toBeGreaterThan(7);
+			state.bufferedEnd = LIVE_WINDOW_S + (Date.now() - NOW) / 1000;
+			await runLive(4000);
+			expect(engine.latency()).toBeLessThan(3);
+		}
+	});
+
+	it("isn't aimed closer than the feed allows after a moment of wrong dates", async () => {
+		create();
+		playLive();
+		state.currentTime -= 3;
+		state.bufferedEnd = state.currentTime + 1;
+		await runLive(20_000);
+		expect(engine.behindLive()).toBeLessThan(1);
+		// As when the quality changes: the playlist isn't in line with what's playing yet.
+		const segments = FakeHls.last.latestLevelDetails?.fragments ?? [];
+		for (const s of segments) s.start -= 7;
+		await run(250);
+		expect(engine.latency()).toBeLessThan(0);
+		for (const s of segments) s.start += 7;
+		await run(250);
+		expect(engine.latency()).toBeCloseTo(5, 0);
+		expect(engine.behindLive()).toBeLessThan(1);
+	});
+
+	/** Starts, and soon after only has half a second buffered for a while, 8 seconds behind live. */
+	async function slowStart(): Promise<void> {
+		create();
+		playLive();
+		await runLive(2000);
+		state.currentTime -= 6;
+		state.bufferedEnd = state.currentTime + 0.5;
+		await runLive(4000);
+		state.bufferedEnd = LIVE_WINDOW_S + (Date.now() - NOW) / 1000;
+	}
+
+	it("is measured afresh as soon as a slow connection has caught up", async () => {
+		await slowStart();
+		await runLive(20_000);
+		// All of it has been good since, so there's room to go closer than at the start.
+		expect(engine.latency()).toBeLessThan(2);
+		expect(video.playbackRate).toBe(1.03);
+	});
+
+	it("isn't taken for live when hls.js jumps ahead by itself", async () => {
+		await slowStart();
+		state.currentTime += 3;
+		await runLive(2000);
+		expect(engine.latency()).toBeCloseTo(5, 0);
+		expect(engine.behindLive()).toBeCloseTo(3, 0);
+	});
+
+	it("grows by playing more slowly when media arrives later, with stalls", async () => {
+		create();
+		playLive();
+		await runLive(20_000);
+		const latency = engine.latency() ?? 0;
+		state.bufferedEnd = state.currentTime + 0.3;
+		for (let i = 0; i < 3; i++) video.dispatchEvent(new Event("waiting"));
+		await runLive(8000);
+		expect(video.playbackRate).toBe(0.97);
+		await runLive(20_000);
+		expect(engine.latency()).toBeGreaterThan(latency + 0.3);
+	});
+
+	it("is right in segments that Kick hasn't dated yet", () => {
+		create();
+		const next = "#EXT-X-PREFETCH:https://cdn.example/later.ts";
+		playLive(2, `${livePlaylist({ late: 8 })}\n${next}`);
+		// Loading the first of the two showed that it's 2s longer than the one before it.
+		const second = FakeHls.last.latestLevelDetails?.fragments.at(-1);
+		if (!second) throw new Error("no segments");
+		second.start += 2;
+		state.currentTime = second.start + 1;
+		expect(engine.latency()).toBeCloseTo(8 - (4 + 2 + 1), 1);
+	});
+
+	it("is right just after a quality change, when the playlist isn't in line yet", () => {
+		create();
+		playLive();
+		const hls = FakeHls.last;
+		for (const f of hls.latestLevelDetails?.fragments ?? []) f.start -= 20;
+		// hls.js still has the segment on screen, with the date that it had.
+		hls.playingDateError = -20;
+		expect(engine.latency()).toBeCloseTo(2, 1);
+	});
+
+	it("doesn't grow when the viewer goes to live right after a rough patch", async () => {
+		create();
+		playLive();
+		await runLive(20_000);
+		for (let i = 0; i < 4; i++) video.dispatchEvent(new Event("waiting"));
+		const position = state.currentTime;
+		engine.goLive();
+		expect(state.currentTime).toBe(position);
+	});
+
+	it("isn't aimed too low when a late feed catches up for a moment", async () => {
+		create();
+		playLive(2, livePlaylist({ late: 20 }));
+		await runLive(20_000, 20);
+		expect(engine.atLiveEdge()).toBe(true);
+		FakeHls.last.loadPlaylist(livePlaylist({ late: 8 }));
+		await run(250);
+		expect(engine.atLiveEdge()).toBe(true);
+	});
+
+	it("is held as low as a feed allows that's late itself", async () => {
+		create();
+		playLive(2, livePlaylist({ late: 20 }));
+		await runLive(20_000, 20);
+		expect(engine.atLiveEdge()).toBe(true);
+		state.currentTime -= 12;
+		expect(engine.atLiveEdge()).toBe(false);
+		await run(500);
+		expect(engine.atLiveEdge()).toBe(true);
+		expect(engine.latency()).toBeCloseTo(21, 0);
+		video.dispatchEvent(new Event("waiting"));
+		expect(engine.atLiveEdge()).toBe(true);
+
+		// The next feed may not be late.
+		FakeHls.last.fail("networkError", "levelLoadError");
+		await vi.advanceTimersByTimeAsync(500);
+		const start = startsBehind(FakeHls.last.loadPlaylist(livePlaylist()));
+		expect(start).toBeCloseTo(10, 0);
+	});
 });
 
 describe("speed", () => {
@@ -1856,22 +2493,28 @@ describe("speed", () => {
 		expect(engine.rate).toBe(1.5);
 	});
 
-	it("goes back to normal when a slow feed keeps running dry", async () => {
-		create();
-		playLive();
-		engine.seekBy(-10);
-		engine.setRate(1.5);
-		await run(6000);
-		const stall = async () => {
-			video.dispatchEvent(new Event("waiting"));
-			await run(500);
-		};
-		await stall();
-		expect(engine.rate).toBe(1.5);
-		for (let i = 0; i < 4; i++) await stall();
-		expect(engine.rate).toBe(1);
-		expect(engine.behindLive()).toBeLessThan(2);
-	});
+	it.each([0, 20])(
+		"goes back to normal when a slow feed that's %i s late keeps running dry",
+		async (late) => {
+			create();
+			playLive(2, livePlaylist({ late }));
+			await runLive(16_000, late);
+			engine.seekBy(-6);
+			engine.setRate(1.5);
+			await run(6000);
+			const stall = async () => {
+				video.dispatchEvent(new Event("waiting"));
+				await run(500);
+			};
+			await stall();
+			expect(engine.rate).toBe(1.5);
+			for (let i = 0; i < 4; i++) await stall();
+			expect(engine.rate).toBe(1);
+			// The rest of the gap closes little by little.
+			await runLive(60_000, late);
+			expect(engine.behindLive()).toBeLessThan(1);
+		},
+	);
 
 	it.each([true, false])(
 		"goes back to normal on reaching live (server time: %s)",
@@ -1941,6 +2584,81 @@ describe("auto quality on the live feed", () => {
 		expect(loading()).toBe(720);
 		await run(60_000);
 		expect(loading()).toBe(1080);
+	});
+
+	it("is taken back from hls.js after a segment that failed", async () => {
+		create();
+		playLive();
+		const hls = FakeHls.last;
+		hls.loadLevel = -1;
+		hls.emit(FakeHls.Events.FRAG_BUFFERED);
+		expect(loading()).toBe(720);
+
+		// If that fails too, not again right away.
+		const isTakenBack = async (seconds: number) => {
+			hls.loadLevel = -1;
+			await runLive(seconds * 1000);
+			hls.emit(FakeHls.Events.FRAG_BUFFERED);
+			return hls.loadLevel !== -1;
+		};
+		expect(await isTakenBack(50)).toBe(false);
+		expect(await isTakenBack(12)).toBe(true);
+		// And if it keeps failing, even later.
+		expect(await isTakenBack(230)).toBe(false);
+		expect(await isTakenBack(12)).toBe(true);
+		// Unless the viewer chooses one.
+		engine.setQuality("480p60");
+		expect(await isTakenBack(2)).toBe(true);
+	});
+
+	it("goes back to the chosen one after a segment that failed", () => {
+		create({ quality: "480p60" });
+		playLive();
+		FakeHls.last.loadLevel = -1;
+		FakeHls.last.emit(FakeHls.Events.FRAG_BUFFERED);
+		expect(loading()).toBe(480);
+	});
+
+	it("is left to hls.js when the browser can't decode the chosen one", async () => {
+		create();
+		playLive();
+		const hls = FakeHls.last;
+		hls.resetMedia();
+		expect(loading()).toBe(720);
+		await run(2000);
+		hls.resetMedia();
+		await run(70_000);
+		hls.emit(FakeHls.Events.FRAG_BUFFERED);
+		expect(hls.loadLevel).toBe(-1);
+
+		// Until the viewer chooses another.
+		engine.setQuality("480p60");
+		hls.loadLevel = -1;
+		hls.emit(FakeHls.Events.FRAG_BUFFERED);
+		expect(loading()).toBe(480);
+	});
+
+	it("is taken back in a new source, even if the last one couldn't be decoded", async () => {
+		create();
+		playLive();
+		FakeHls.last.resetMedia();
+		await run(2000);
+		FakeHls.last.resetMedia();
+		FakeHls.last.fail("networkError", "levelLoadError");
+		await vi.advanceTimersByTimeAsync(500);
+		playLive();
+		FakeHls.last.loadLevel = -1;
+		FakeHls.last.emit(FakeHls.Events.FRAG_BUFFERED);
+		expect(loading()).toBe(720);
+	});
+
+	it("is left to hls.js in the recording", () => {
+		create();
+		playLive();
+		engine.setRecording(RECORDING);
+		engine.seekToDate(Date.now() - 600_000);
+		playRecording();
+		expect(FakeHls.last.loadLevel).toBe(-1);
 	});
 
 	it("comes back up at once for a new stream", async () => {
