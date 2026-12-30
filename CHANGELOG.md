@@ -2,6 +2,20 @@
 
 What changed for people using the script, newest first. Versions follow [Semantic Versioning](https://semver.org), and the format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.1.9] - 2026-12-30
+
+### Changed
+
+- Kick player: after connection trouble, the video skips ahead to near live when you've missed a lot, instead of slowly catching up.
+
+### Fixed
+
+- Kick player: short pauses and interruptions no longer add up until you're far behind live. If you pause or rewind by about 4 seconds or more, you still keep your place until you click LIVE.
+- Kick player: when the browser pauses a muted stream in a background tab, it goes on at live when you come back to the tab.
+- Kick player: it no longer shows LIVE while you're several seconds behind after a long connection problem.
+- Kick player: a brief loading problem no longer leaves you stuck at the lowest quality.
+- Kick player: clicking LIVE when you're already close to live no longer jumps back.
+
 ## [0.1.8] - 2026-12-24
 
 ### Changed
