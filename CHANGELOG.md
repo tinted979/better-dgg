@@ -2,6 +2,16 @@
 
 What changed for people using the script, newest first. Versions follow [Semantic Versioning](https://semver.org), and the format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.1.8] - 2026-12-24
+
+### Changed
+
+- Kick player: if you're paused or a bit behind live when the streamer restarts, you usually keep your place in the new stream instead of being moved to live. If you're watching faster than normal, that speed usually stays on until you've caught up.
+
+### Fixed
+
+- Kick player: after the streamer restarts and the new stream is already playing, it's no longer interrupted again up to a minute later.
+
 ## [0.1.7] - 2026-12-23
 
 ### Fixed
